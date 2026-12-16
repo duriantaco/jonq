@@ -173,6 +173,85 @@ class TestJsonToTable:
         table = json_to_table(data, max_width=40)
         assert "\u2026" in table
 
+    def test_mixed_array_object_before_scalar(self):
+        data = json.dumps([{"id": 1}, 42])
+        table = json_to_table(data)
+        lines = table.split("\n")
+        assert len(lines) == 4
+        assert [c.strip() for c in lines[0].split("|")] == ["id", "value"]
+        assert [c.strip() for c in lines[2].split("|")] == ["1", "null"]
+        assert [c.strip() for c in lines[3].split("|")] == ["null", "42"]
+
+    def test_mixed_array_scalar_before_object(self):
+        data = json.dumps([42, {"id": 1}])
+        table = json_to_table(data)
+        lines = table.split("\n")
+        assert len(lines) == 4
+        assert [c.strip() for c in lines[0].split("|")] == ["value", "id"]
+        assert [c.strip() for c in lines[2].split("|")] == ["42", "null"]
+        assert [c.strip() for c in lines[3].split("|")] == ["null", "1"]
+
+    def test_mixed_array_with_string(self):
+        data = json.dumps([{"id": 1}, "str"])
+        table = json_to_table(data)
+        lines = table.split("\n")
+        assert len(lines) == 4
+        assert [c.strip() for c in lines[0].split("|")] == ["id", "value"]
+        assert [c.strip() for c in lines[2].split("|")] == ["1", "null"]
+        assert [c.strip() for c in lines[3].split("|")] == ["null", "str"]
+
+    def test_mixed_array_with_null(self):
+        data = json.dumps([{"id": 1}, None])
+        table = json_to_table(data)
+        lines = table.split("\n")
+        assert len(lines) == 4
+        assert [c.strip() for c in lines[0].split("|")] == ["id", "value"]
+        assert [c.strip() for c in lines[2].split("|")] == ["1", "null"]
+        assert [c.strip() for c in lines[3].split("|")] == ["null", "null"]
+
+    def test_mixed_array_five_elements(self):
+        data = json.dumps(
+            [{"id": 1, "name": "a"}, 42, None, "str", {"id": 2, "name": "b"}]
+        )
+        table = json_to_table(data)
+        lines = table.split("\n")
+        assert len(lines) == 7
+        assert [c.strip() for c in lines[0].split("|")] == ["id", "name", "value"]
+        assert [c.strip() for c in lines[2].split("|")] == ["1", "a", "null"]
+        assert [c.strip() for c in lines[3].split("|")] == ["null", "null", "42"]
+        assert [c.strip() for c in lines[4].split("|")] == ["null", "null", "null"]
+        assert [c.strip() for c in lines[5].split("|")] == ["null", "null", "str"]
+        assert [c.strip() for c in lines[6].split("|")] == ["2", "b", "null"]
+
+    def test_mixed_array_dict_with_value_key(self):
+        data = json.dumps([{"id": 1, "value": "x"}, 42])
+        table = json_to_table(data)
+        lines = table.split("\n")
+        assert len(lines) == 4
+        assert [c.strip() for c in lines[0].split("|")] == ["id", "value"]
+        assert [c.strip() for c in lines[2].split("|")] == ["1", "x"]
+        assert [c.strip() for c in lines[3].split("|")] == ["null", "42"]
+
+    def test_mixed_array_with_nested_list(self):
+        data = json.dumps([{"id": 1}, [10, 20]])
+        table = json_to_table(data)
+        lines = table.split("\n")
+        assert len(lines) == 4
+        assert [c.strip() for c in lines[0].split("|")] == ["id", "value"]
+        assert [c.strip() for c in lines[2].split("|")] == ["1", "null"]
+        assert [c.strip() for c in lines[3].split("|")] == ["null", "[10, 20]"]
+
+    def test_all_scalars_mixed_types_preserved(self):
+        payload = '[1, "two", null, true]'
+        assert json_to_table(payload) == payload
+
+    def test_all_objects_do_not_add_value_column(self):
+        data = json.dumps([{"id": 1, "name": "a"}, {"id": 2, "name": "b"}])
+        table = json_to_table(data)
+        lines = table.split("\n")
+        assert len(lines) == 4
+        assert [c.strip() for c in lines[0].split("|")] == ["id", "name"]
+
 
 class TestRenderTable:
     def test_empty_rows(self):

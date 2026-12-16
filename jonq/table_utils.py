@@ -17,10 +17,14 @@ def json_to_table(json_text, *, color=False, max_width=None):
     if not isinstance(data, list) or not data:
         return json_text
 
-    if not isinstance(data[0], dict):
+    if not any(isinstance(item, dict) for item in data):
         return json_text
 
-    return render_table(data, color=color, max_width=max_width)
+    rows = [
+        item if isinstance(item, dict) else {"value": item}
+        for item in data
+    ]
+    return render_table(rows, color=color, max_width=max_width)
 
 
 def _format_value(val):

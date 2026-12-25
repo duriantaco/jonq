@@ -27,6 +27,7 @@
 - Preserve `false` and quoted keys in jq queries. Apply filters, sorting, and limits to the intended rows, and compare numeric thresholds against JSON numbers.
 - Keep query diagnostics on stderr and suggest repairs using the original input path or stdin. Repairs change field references and preserve literal values. Preserve raw value whitespace and clear stale CSV exports after successful empty queries.
 - Read complete jq output, handle subprocess errors, and preserve valid JSON when combining streamed chunks.
+- Match `like` patterns with only `%` as a wildcard, anywhere in the pattern. Regex characters such as `+`, `.`, and `(` now match themselves.
 
 ## [v0.3.4] - 2026-04-30
 

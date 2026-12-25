@@ -203,18 +203,7 @@ def generate_jq_expression(expr: Expression, context: str = "root") -> str:
         if op == "contains":
             return f"(({left} != null) and (({left} | tostring) | contains({right})))"
         elif op == "like":
-            pattern = right.strip('"')
-            if pattern.startswith("%") and pattern.endswith("%"):
-                inner = pattern[1:-1]
-                return f'({left} | tostring | test("{inner}"))'
-            elif pattern.startswith("%"):
-                suffix = pattern[1:]
-                return f'({left} | tostring | endswith("{suffix}"))'
-            elif pattern.endswith("%"):
-                prefix = pattern[:-1]
-                return f'({left} | tostring | startswith("{prefix}"))'
-            else:
-                return f'({left} | tostring | test("{pattern}"))'
+            return f"({left} | tostring | {_like_test(json.loads(right))})"
         else:
             if op in {"<", "<=", ">", ">="}:
                 left_expr, right_expr = expr.args
@@ -260,6 +249,30 @@ def generate_jq_expression(expr: Expression, context: str = "root") -> str:
         return "(" + " ".join(parts) + ")"
 
     return str(expr.value)
+
+
+def _like_test(pattern: str) -> str:
+    """Build the jq test for a LIKE pattern, where only `%` is special."""
+
+    def literal(text: str) -> str:
+        return json.dumps(text, ensure_ascii=False)
+
+    def regex(text: str) -> str:
+        return re.sub(r"([\\^$.|?*+()\[\]{}])", r"\\\1", text)
+
+    starts_open = pattern.startswith("%")
+    ends_open = pattern.endswith("%")
+    text = pattern.removeprefix("%").removesuffix("%")
+    if "%" in text:
+        body = ".*".join(regex(part) for part in text.split("%"))
+        start = "" if starts_open else r"\A"
+        end = "" if ends_open else r"\z"
+        return f'test({literal(start + body + end)}; "p")'
+    if starts_open and not ends_open:
+        return f"endswith({literal(text)})"
+    if ends_open and not starts_open:
+        return f"startswith({literal(text)})"
+    return f"test({literal(regex(text))})"
 
 
 def _is_numeric_literal(expr: Expression) -> bool:

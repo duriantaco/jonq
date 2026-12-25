@@ -111,3 +111,24 @@ def test_jsonl_output_format():
     assert result.output_format == "jsonl"
     assert result.text == '{"name":"A"}\n{"name":"B"}'
     assert result.data is None
+
+
+@pytest.mark.parametrize(
+    "pattern, expected",
+    [
+        ("%C++%", ["C++ guide"]),
+        ("%(%", ["f(x)"]),
+        ("%a.c%", ["a.c"]),
+        ("a.%", ["a.c"]),
+        ("A%n", ["Alan", "Allison"]),
+        ("%l%n", ["Alan", "Allison", "xAlan"]),
+        ("A%s%", ["Allison"]),
+    ],
+)
+def test_like_treats_only_percent_as_special(pattern, expected):
+    names = ["C++ guide", "C guide", "f(x)", "a.c", "abc", "Alan", "Allison", "xAlan"]
+    data = [{"name": name} for name in names]
+
+    result = query(data, f"select name if name like '{pattern}'")
+
+    assert [row["name"] for row in result] == expected

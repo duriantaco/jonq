@@ -207,14 +207,16 @@ def parse_condition_string(cond_str: str, *, allow_alias_arithmetic: bool = Fals
         if (pattern.startswith('"') and pattern.endswith('"')) or (
             pattern.startswith("'") and pattern.endswith("'")
         ):
-            pattern = pattern[1:-1]
+            pattern = decode_quoted_key(pattern)
         return Condition(
             Expression(
                 ExprType.BINARY_CONDITION,
                 "like",
                 [
                     parse_operand(field, field_position=True),
-                    Expression(ExprType.LITERAL, f'"{pattern}"'),
+                    Expression(
+                        ExprType.LITERAL, json.dumps(pattern, ensure_ascii=False)
+                    ),
                 ],
             )
         )

@@ -288,6 +288,8 @@ The ``FROM`` clause lets you target a specific part of the JSON structure, such 
 
 For a root array, use ``from []`` when returning a parent field alongside
 values from one child array, as in ``select name, orders[].item from []``.
+Each order produces a row. A parent with no orders produces no rows.
+An order with a missing ``item`` produces a null value for that column.
 Filters in that projection refer to the parent. Choose ``from [].orders`` to
 filter by order fields. Query independent child arrays separately.
 

@@ -126,11 +126,15 @@ def generate_jq_path(path: Path, context: str = "root", null_check: bool = True)
     result = base
     for i, element in enumerate(path.elements):
         if element.type == PathType.FIELD:
-            result += f".{_quote(element.value)}"
             indexed = (
                 i + 1 < len(path.elements)
                 and path.elements[i + 1].type == PathType.ARRAY_INDEX
             )
+            if indexed:
+                # In .field[0]? the optional index does not protect .field
+                # when the parent is a string or another non-object.
+                result = f"({result or '.'} | (objects // null))"
+            result += f".{_quote(element.value)}"
             if null_check and not indexed:
                 result += "?"
         elif element.type == PathType.ARRAY:
@@ -667,11 +671,16 @@ def _gen_field_selector(
     context = "array" if base_context == "root" else base_context
     if ftype == "field":
         field = _strip_array_context(params[0], aggregate_scope) if aggregate_scope else params[0]
-        path = generate_jq_path(parse_path(field), base_context)
-        if base_context == "group":
-            path = f".[0] | {path}"
-        # A boxed value distinguishes false and null from a filter that emitted nothing.
-        return f"{key}: (({path} | [.]) // [null] | .[])"
+        path = parse_path(field)
+        source = ".[0] | " if base_context == "group" else ""
+        # A missing array has no children. Apply the null fallback to the
+        # field of each existing child, never to the expansion itself.
+        if _path_iterates(path):
+            last = max(i for i, part in enumerate(path.elements) if part.type == PathType.ARRAY)
+            source += generate_jq_path(Path(path.elements[:last + 1]), base_context) + " | "
+            path = Path(path.elements[last + 1:])
+        value = generate_jq_path(path, base_context)
+        return f"{key}: ({source}(({value} | [.]) // [null] | .[]))"
     if ftype == "aggregation":
         func, param = params
         value = _aggregate(func, param, context, aggregate_scope)

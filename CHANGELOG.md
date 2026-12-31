@@ -16,6 +16,7 @@
 - Streaming reads local root-array JSON incrementally and still checks referenced fields. The CLI stages JSON, JSONL, and raw results on disk until processing succeeds.
 
 ### Fixed
+- Expanding a child array beside a parent field no longer adds an empty row for parents with no children. Indexed lookups tolerate fields that vary between strings and objects.
 - Keep nested calculations on the same child row. Count each matching parent once and apply filters before grouping.
 - Skip missing and null inputs in aggregates. Keep zero and false in counts. Support calculated group keys and text dates in min and max.
 - Keep both values when selected paths share a last key. Report ambiguous columns, invalid expressions and missing source arrays.

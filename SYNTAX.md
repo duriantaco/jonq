@@ -77,6 +77,8 @@ one child array.
 select name, orders[].item as ordered_item from []
 ```
 
+Each order produces one row. A parent with no orders produces no rows.
+An order without an `item` still produces a row with a null `ordered_item`.
 In a mixed parent and child projection, filters apply to the parent. To
 filter by child fields, select the child rows with `from [].orders`. Query
 independent child arrays separately. Selecting an indexed value such as

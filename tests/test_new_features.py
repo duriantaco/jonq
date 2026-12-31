@@ -119,8 +119,7 @@ class TestLikeOperator:
 
     def test_like_exact(self):
         jq = _filter("select * if name like 'Alice'")
-        assert "test" in jq
-        assert '"Alice"' in jq
+        assert '. == "Alice"' in jq
 
 
 

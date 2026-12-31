@@ -135,13 +135,22 @@ select * if not city = 'New York'
 ```
 
 ### LIKE Operator
-Pattern matching with `%` as wildcard:
+
+`like` matches the whole value and is case-sensitive. Use `%` for zero or more
+characters, including newlines. All other characters match literally.
+
 ```bash
+select * if name like 'Al'        # exactly "Al"
 select * if name like 'Al%'       # starts with "Al"
 select * if name like '%ice'      # ends with "ice"
 select * if name like '%li%'      # contains "li"
+select * if name like 'A%n'       # starts with "A" and ends with "n"
 select * if email like '%@gmail%' # contains "@gmail"
 ```
+
+Strings and numbers can match. Missing fields, nulls, booleans, arrays, and
+objects do not match. Use `tags[] like 'a%'` to select a row once if any tag
+starts with `a`.
 
 ### BETWEEN Operator
 ```bash

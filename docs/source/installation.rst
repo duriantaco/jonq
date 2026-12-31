@@ -9,13 +9,10 @@ Before installing jonq, ensure you have the following:
 * Python 3.9 or higher
 * jq command-line tool for SQL-like queries
 
-The native ``triage`` and ``connections`` reports use Python's standard library.
-
 Installing jq
 --------------
 
-Install the jq command-line tool to run SQL-like queries and the cookbook's
-evidence export queries.
+Install the jq command-line tool to run SQL-like queries.
 
 For Linux (Debian/Ubuntu):
 

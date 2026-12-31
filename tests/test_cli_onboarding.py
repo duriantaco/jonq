@@ -250,7 +250,7 @@ def test_inspect_prioritizes_a_runnable_query_for_wrapped_rows(tmp_path):
 def test_inspect_suggestion_queries_literal_dotted_keys(tmp_path):
     source = tmp_path / "record.json"
     source.write_text(
-        json.dumps([{"id.orig_h": "192.0.2.10", "id.resp_h": "198.51.100.12"}]),
+        json.dumps([{"item.sku_id": "A.12.8", "item.lot_id": "B.34.9"}]),
         encoding="utf-8",
     )
 
@@ -258,8 +258,8 @@ def test_inspect_suggestion_queries_literal_dotted_keys(tmp_path):
     result = run_jonq(*first[1:])
 
     assert result.returncode == 0, result.stderr
-    assert "192.0.2.10" in result.stdout
-    assert "198.51.100.12" in result.stdout
+    assert "A.12.8" in result.stdout
+    assert "B.34.9" in result.stdout
 
 
 def test_inspect_boolean_filter_suggestion_handles_quoted_keys(tmp_path):

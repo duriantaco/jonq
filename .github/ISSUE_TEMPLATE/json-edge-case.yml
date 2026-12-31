@@ -50,7 +50,6 @@ body:
       options:
         - file
         - stdin
-        - URL
         - glob
         - NDJSON
         - follow mode

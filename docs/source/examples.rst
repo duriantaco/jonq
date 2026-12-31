@@ -223,12 +223,6 @@ Consider ``nested.json``:
 Multiple Input Sources
 -----------------------
 
-- **URL fetch:**
-
-  .. code-block:: bash
-
-     jonq https://api.example.com/users.json "select name, email"
-
 - **Glob multiple files:**
 
   .. code-block:: bash

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 VERSION = "0.3.4"
-USER_AGENT = f"jonq/{VERSION}"
 
 
 class _Colors:
@@ -54,7 +53,6 @@ class _Colors:
         return self._code("\033[2J\033[H")
 
 
-URL_FETCH_TIMEOUT = 30  # seconds
 WATCH_POLL_INTERVAL = 0.5  # seconds
 WATCH_RETRY_INTERVAL = 1.0  # seconds on OS error
 NDJSON_SNIFF_LINES = 10  # how many lines to check

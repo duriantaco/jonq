@@ -15,7 +15,6 @@ from jonq.ast import (
 )
 from jonq.generator import generate_jq_condition
 from jonq.parser import _QUOTED_KEY, contains_aggregate, decode_quoted_key, parse_expression, parse_path
-from jonq.utils import _split_top_level
 
 _NUM_RE = re.compile(r"^[+-]?((\d+(\.\d*)?)|(\.\d+))([eE][+-]?\d+)?$")
 _FIELD_TOKEN = re.compile(rf"(?:{_QUOTED_KEY.pattern}|[\w.\[\]-])+")
@@ -58,12 +57,43 @@ def _normalize_equals(s: str) -> str:
     )
 
 
+def _condition_syntax(s: str) -> str:
+    """Hide quoted text from operator searches while preserving string offsets."""
+    return _QUOTED_KEY.sub(lambda m: "_" * len(m.group()), s)
+
+
+def _logical_operator(syntax: str) -> Optional[re.Match]:
+    """Split on OR before AND, ignoring nested expressions and BETWEEN bounds."""
+    depth = 0
+    between = False
+    first_and = None
+    for match in re.finditer(r"[()]|(?<=\s)(?:or|and|between)(?=\s)", syntax, re.IGNORECASE):
+        token = match.group().lower()
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+        elif depth == 0:
+            if token == "or":
+                return match
+            if token == "between":
+                # A field named "between" can also be a comparison operand.
+                if not between:
+                    field = re.sub(r"^(?:not\s+)+", "", syntax[:match.start()], flags=re.IGNORECASE)
+                    between = _FIELD_TOKEN.fullmatch(field.strip()) is not None
+            elif between:
+                between = False
+            elif first_and is None:
+                first_and = match
+    return first_and
+
+
 def _strip_outer_parens(s: str) -> str:
     s = s.strip()
     while s.startswith("(") and s.endswith(")"):
         depth = 0
         ok = True
-        for i, ch in enumerate(s):
+        for i, ch in enumerate(_condition_syntax(s)):
             if ch == "(":
                 depth += 1
             elif ch == ")":
@@ -140,13 +170,18 @@ def parse_condition_string(cond_str: str, *, allow_alias_arithmetic: bool = Fals
                 raise ValueError(f"Expected a field path or literal, got {expr.value!r}")
         return expr
 
-    left, right = _split_top_level(s, " or ")
-    if left is not None:
-        return OrCondition(parse_child(left), parse_child(right))
+    syntax = _condition_syntax(s)
+    operator = _logical_operator(syntax)
+    if operator:
+        condition = OrCondition if operator.group().lower() == "or" else AndCondition
+        return condition(
+            parse_child(s[:operator.start()]), parse_child(s[operator.end():])
+        )
 
-    stripped = s.strip()
+    if s.lower().startswith("not "):
+        return NotCondition(parse_child(s[4:]))
 
-    m = re.match(r"^(.+?)\s+is\s+not\s+null\s*$", stripped, flags=re.IGNORECASE)
+    m = re.match(r"^(.+?)\s+is\s+not\s+null\s*$", s, flags=re.IGNORECASE)
     if m:
         field = m.group(1).strip()
         return Condition(
@@ -155,7 +190,7 @@ def parse_condition_string(cond_str: str, *, allow_alias_arithmetic: bool = Fals
                 Expression(ExprType.LITERAL, "null"),
             ])
         )
-    m = re.match(r"^(.+?)\s+is\s+null\s*$", stripped, flags=re.IGNORECASE)
+    m = re.match(r"^(.+?)\s+is\s+null\s*$", s, flags=re.IGNORECASE)
     if m:
         field = m.group(1).strip()
         return Condition(
@@ -165,23 +200,9 @@ def parse_condition_string(cond_str: str, *, allow_alias_arithmetic: bool = Fals
             ])
         )
 
-    if stripped.lower().startswith("not "):
-        inner = stripped[4:].strip()
-        return NotCondition(parse_child(inner))
-
-    m = re.match(r"^(.*?)\s+between\s+(.+?)\s+and\s+(.+?)\s*$", s, flags=re.IGNORECASE)
+    m = re.match(r"^(.*?)\s+between\s+(.+?)\s+and\s+(.+?)\s*$", syntax, flags=re.IGNORECASE)
     if m:
-        field, low, high = m.groups()
-        parse_operand(field, field_position=True)
-        return BetweenCondition(field.strip(), low.strip(), high.strip())
-
-    left, right = _split_top_level(s, " and ")
-    if left is not None:
-        return AndCondition(parse_child(left), parse_child(right))
-
-    m = re.match(r"^(.*?)\s+between\s+(\S+)\s+and\s+(\S+)\s*$", s, flags=re.IGNORECASE)
-    if m:
-        field, low, high = m.groups()
+        field, low, high = (s[m.start(i):m.end(i)] for i in (1, 2, 3))
         parse_operand(field, field_position=True)
         return BetweenCondition(field.strip(), low.strip(), high.strip())
 
@@ -200,10 +221,10 @@ def parse_condition_string(cond_str: str, *, allow_alias_arithmetic: bool = Fals
             values.append(v)
         return InCondition(field, values)
 
-    m = re.match(r"^(.+?)\s+like\s+(.+)$", s, flags=re.IGNORECASE)
+    m = re.search(r"\s+like\s+", syntax, flags=re.IGNORECASE)
     if m:
-        field = m.group(1).strip()
-        pattern = m.group(2).strip()
+        field = s[:m.start()].strip()
+        pattern = s[m.end():].strip()
         if (pattern.startswith('"') and pattern.endswith('"')) or (
             pattern.startswith("'") and pattern.endswith("'")
         ):

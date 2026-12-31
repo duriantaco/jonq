@@ -203,7 +203,12 @@ def generate_jq_expression(expr: Expression, context: str = "root") -> str:
         if op == "contains":
             return f"(({left} != null) and (({left} | tostring) | contains({right})))"
         elif op == "like":
-            return f"({left} | tostring | {_like_test(json.loads(right))})"
+            predicate = _like_test(json.loads(right))
+            # An array path can yield several values, but the row matches only once.
+            return (
+                f'any({left}; (type == "string" or type == "number") '
+                f"and (tostring | {predicate}))"
+            )
         else:
             if op in {"<", "<=", ">", ">="}:
                 left_expr, right_expr = expr.args
@@ -260,6 +265,10 @@ def _like_test(pattern: str) -> str:
     def regex(text: str) -> str:
         return re.sub(r"([\\^$.|?*+()\[\]{}])", r"\\\1", text)
 
+    if "%" not in pattern:
+        return f". == {literal(pattern)}"
+
+    pattern = re.sub(r"%+", "%", pattern)
     starts_open = pattern.startswith("%")
     ends_open = pattern.endswith("%")
     text = pattern.removeprefix("%").removesuffix("%")

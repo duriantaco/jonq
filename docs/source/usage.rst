@@ -389,11 +389,15 @@ Advanced Operators
 
   .. code-block:: bash
 
+     jonq data.json "select * if name like 'Al'"       # exactly "Al"
      jonq data.json "select * if name like 'Al%'"      # starts with "Al"
      jonq data.json "select * if name like '%ice'"      # ends with "ice"
      jonq data.json "select * if name like '%li%'"      # contains "li"
+     jonq data.json "select * if name like 'A%n'"      # starts with "A" and ends with "n"
 
-  Uses ``%`` as wildcard for pattern matching.
+  Matching is case-sensitive and covers the whole string or number.
+  Only ``%`` is special. It matches zero or more characters, including newlines.
+  To find a substring, put ``%`` on both sides of it.
 
 - **BETWEEN (Numeric Ranges):**
 

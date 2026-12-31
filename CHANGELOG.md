@@ -19,6 +19,7 @@
 - **Inspect suggestions** find nested row arrays and show runnable `from` queries. Inspect accepts piped JSON and NDJSON files.
 
 ### Changed
+- `like 'Al'` now matches only `Al`. Use `like '%Al%'` for a substring. Only strings and numbers can match.
 - Scan and alert text reports lead with the observed activity and show commands for opening cited lines in named files. Scan reports distinguish empty scope, no eligible records, and windows below the threshold.
 - Selecting parent fields alongside unaggregated child values requires an explicit row source. Query independent child arrays separately.
 - Streaming reads local root-array JSON incrementally and still checks referenced fields. The CLI stages JSON, JSONL, and raw results on disk until processing succeeds.
@@ -28,6 +29,7 @@
 - Keep query diagnostics on stderr and suggest repairs using the original input path or stdin. Repairs change field references and preserve literal values. Preserve raw value whitespace and clear stale CSV exports after successful empty queries.
 - Read complete jq output, handle subprocess errors, and preserve valid JSON when combining streamed chunks.
 - Match `like` patterns with only `%` as a wildcard, anywhere in the pattern. Regex characters such as `+`, `.`, and `(` now match themselves.
+- Return a row once when several array items match `like`. Keep punctuation and keywords inside quoted patterns when combining filters.
 
 ## [v0.3.4] - 2026-04-30
 

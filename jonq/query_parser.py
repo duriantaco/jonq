@@ -14,10 +14,21 @@ from jonq.ast import (
     OrCondition,
 )
 from jonq.generator import generate_jq_condition
-from jonq.parser import _QUOTED_KEY, contains_aggregate, decode_quoted_key, parse_expression, parse_path
+from jonq.parser import (
+    _AGGREGATE_FUNCTIONS,
+    _FIELD_TOKEN,
+    _MULTI_ARG_FUNCTIONS,
+    _QUOTED_KEY,
+    _SCALAR_FUNCTIONS,
+    _expression_syntax,
+    _split_args,
+    contains_aggregate,
+    decode_quoted_key,
+    parse_expression,
+    parse_path,
+)
 
 _NUM_RE = re.compile(r"^[+-]?((\d+(\.\d*)?)|(\.\d+))([eE][+-]?\d+)?$")
-_FIELD_TOKEN = re.compile(rf"(?:{_QUOTED_KEY.pattern}|[\w.\[\]-])+")
 
 
 def tokenize_query(query: str) -> list[str]:
@@ -57,11 +68,6 @@ def _normalize_equals(s: str) -> str:
     )
 
 
-def _condition_syntax(s: str) -> str:
-    """Hide quoted text from operator searches while preserving string offsets."""
-    return _QUOTED_KEY.sub(lambda m: "_" * len(m.group()), s)
-
-
 def _logical_operator(syntax: str) -> Optional[re.Match]:
     """Split on OR before AND, ignoring nested expressions and BETWEEN bounds."""
     depth = 0
@@ -93,7 +99,7 @@ def _strip_outer_parens(s: str) -> str:
     while s.startswith("(") and s.endswith(")"):
         depth = 0
         ok = True
-        for i, ch in enumerate(_condition_syntax(s)):
+        for i, ch in enumerate(_expression_syntax(s)):
             if ch == "(":
                 depth += 1
             elif ch == ")":
@@ -118,24 +124,15 @@ def _find_top_level_comparison_span(s: str):
         (" < ", "<"),
     ]
     depth = 0
-    in_sq = in_dq = False
-    i = 0
-    while i < len(s):
-        ch = s[i]
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-        elif ch == '"' and not in_sq:
-            in_dq = not in_dq
-        elif ch == "(" and not in_sq and not in_dq:
+    for i, ch in enumerate(s):
+        if ch == "(":
             depth += 1
-        elif ch == ")" and not in_sq and not in_dq:
+        elif ch == ")":
             depth -= 1
-        if depth == 0 and not in_sq and not in_dq:
-            for pat, op in patterns:
-                L = len(pat)
-                if s.startswith(pat, i):
-                    return i, i + L, op
-        i += 1
+        elif depth == 0 and ch == " ":
+            for pattern, op in patterns:
+                if s.startswith(pattern, i):
+                    return i, i + len(pattern), op
     return -1, -1, ""
 
 
@@ -170,7 +167,7 @@ def parse_condition_string(cond_str: str, *, allow_alias_arithmetic: bool = Fals
                 raise ValueError(f"Expected a field path or literal, got {expr.value!r}")
         return expr
 
-    syntax = _condition_syntax(s)
+    syntax = _expression_syntax(s)
     operator = _logical_operator(syntax)
     if operator:
         condition = OrCondition if operator.group().lower() == "or" else AndCondition
@@ -206,20 +203,14 @@ def parse_condition_string(cond_str: str, *, allow_alias_arithmetic: bool = Fals
         parse_operand(field, field_position=True)
         return BetweenCondition(field.strip(), low.strip(), high.strip())
 
-    m = re.match(r"^(.+?)\s+in\s*\((.+)\)\s*$", s, flags=re.IGNORECASE)
+    m = re.match(r"^(.+?)\s+in\s*\((.*)\)\s*$", syntax, flags=re.IGNORECASE)
     if m:
-        field = m.group(1).strip()
+        field = s[m.start(1):m.end(1)].strip()
         parse_operand(field, field_position=True)
-        values_str = m.group(2)
-        values = []
-        for v in values_str.split(","):
-            v = v.strip()
-            if (v.startswith('"') and v.endswith('"')) or (
-                v.startswith("'") and v.endswith("'")
-            ):
-                v = f'"{v[1:-1]}"'
-            values.append(v)
-        return InCondition(field, values)
+        values = [_expr_from_string(v) for v in _split_args(s[m.start(2):m.end(2)])]
+        if not values or any(v.type != ExprType.LITERAL for v in values):
+            raise ValueError("IN expects a list of literal values")
+        return InCondition(field, [v.value for v in values])
 
     m = re.search(r"\s+like\s+", syntax, flags=re.IGNORECASE)
     if m:
@@ -242,9 +233,9 @@ def parse_condition_string(cond_str: str, *, allow_alias_arithmetic: bool = Fals
             )
         )
 
-    m = re.match(r"^(.*?)\s+contains\s+(.+)$", s, flags=re.IGNORECASE)
+    m = re.match(r"^(.*?)\s+contains\s+(.+)$", syntax, flags=re.IGNORECASE)
     if m:
-        field, value = m.groups()
+        field, value = (s[m.start(i):m.end(i)] for i in (1, 2))
         field_expr = parse_operand(field.strip(), field_position=True)
         value = value.strip()
         if (value.startswith('"') and value.endswith('"')) or (
@@ -258,7 +249,7 @@ def parse_condition_string(cond_str: str, *, allow_alias_arithmetic: bool = Fals
         )
 
     comparison = f" {s} "
-    i0, i1, op = _find_top_level_comparison_span(comparison)
+    i0, i1, op = _find_top_level_comparison_span(f" {syntax} ")
     if i0 != -1:
         left = comparison[:i0].strip()
         right = comparison[i1:].strip()
@@ -290,16 +281,6 @@ def parse_condition(tokens: list[str]) -> Optional[str]:
     return generate_jq_condition(cond, "root")
 
 
-_SCALAR_FUNCTIONS = {
-    "upper", "lower", "length", "round", "abs", "ceil", "floor",
-    "int", "float", "str", "string", "to_number", "to_string",
-    "keys", "values", "type", "trim", "reverse", "sort", "unique",
-    "flatten", "not_null", "to_entries", "from_entries",
-    "todate", "fromdate", "date", "timestamp",
-    "ltrim", "rtrim", "tojson", "fromjson",
-}
-_MULTI_ARG_FUNCTIONS = {"coalesce", "if_null"}
-_AGGREGATE_FUNCTIONS = {"count", "sum", "avg", "min", "max"}
 _ARITHMETIC_OPS = {"+", "-", "*", "/", "%", "^", "||"}
 _FILTER_CLAUSES = {"if", "where"}
 _SELECT_CLAUSES = _FILTER_CLAUSES | {"sort", "group", "having", "from", "limit"}
@@ -319,6 +300,34 @@ def _quoted_field(token: str) -> tuple[str, str]:
     ):
         token = name
     return token, name.replace(" ", "_")
+
+
+def _distinct_column_names(fields: list[tuple], derived_names: dict[int, str]) -> list[tuple]:
+    """Give every selected column its own output key.
+
+    A nested field is named after its last key, so `select id, user.id` would
+    write both values to `id`. When names collide, nested fields take their
+    full path as the name. Columns that still share a name need an alias.
+    """
+    names = [field[-1] for field in fields]
+    counts: dict[str, int] = {}
+    for name in names:
+        counts[name] = counts.get(name, 0) + 1
+    for index, path in derived_names.items():
+        if counts[names[index]] > 1 and len(parse_path(path).elements) > 1:
+            names[index] = path
+    seen: set[str] = set()
+    for index, name in enumerate(names):
+        if name == "*":
+            continue
+        if name in seen:
+            source = derived_names.get(index)
+            hint = f" For example: {source} as {fields[index][-1]}_2" if source else ""
+            raise ValueError(
+                f"Two selected columns are both named {name!r}. Rename one with 'as'.{hint}"
+            )
+        seen.add(name)
+    return [field[:-1] + (name,) for field, name in zip(fields, names)]
 
 
 def _join_quoted_path_tokens(tokens: list[str]) -> list[str]:
@@ -357,6 +366,8 @@ def parse_query_structure(tokens: list[str]) -> tuple:
         distinct = True
         i += 1
     fields = []
+    # Paths of fields named after their last key, by position in `fields`.
+    derived_names: dict[int, str] = {}
     expecting_field = True
     while i < len(tokens) and tokens[i].lower() not in _SELECT_CLAUSES:
         if tokens[i] == ",":
@@ -378,8 +389,9 @@ def parse_query_structure(tokens: list[str]) -> tuple:
                 while i < len(tokens) and tokens[i].lower() != "end":
                     case_tokens.append(tokens[i])
                     i += 1
-                if i < len(tokens) and tokens[i].lower() == "end":
-                    i += 1
+                if i == len(tokens):
+                    raise ValueError("CASE requires END")
+                i += 1
                 case_expr = " ".join(case_tokens)
                 alias = None
                 if i < len(tokens) and tokens[i] == "as":
@@ -457,10 +469,15 @@ def parse_query_structure(tokens: list[str]) -> tuple:
                     and inner_tokens[0].lower() == "distinct"
                 ):
                     cd_field = " ".join(inner_tokens[1:])
+                    if not _FIELD_TOKEN.fullmatch(cd_field):
+                        raise ValueError("count(distinct ...) requires one field path")
                     alias = alias or f"count_distinct_{cd_field.replace('.', '_')}"
                     fields.append(("count_distinct", cd_field, alias))
                 elif func_lower in _MULTI_ARG_FUNCTIONS:
                     alias = alias or f"{func_lower}_{len(fields) + 1}"
+                    fields.append(("expression", f"{func_lower}({inner_expr})", alias))
+                elif func_lower in _SCALAR_FUNCTIONS and not _FIELD_TOKEN.fullmatch(inner_expr):
+                    alias = alias or f"expr_{len(fields) + 1}"
                     fields.append(("expression", f"{func_lower}({inner_expr})", alias))
                 elif func_lower in _SCALAR_FUNCTIONS:
                     alias = alias or f"{func_lower}_{inner_expr.replace('.', '_')}"
@@ -514,6 +531,8 @@ def parse_query_structure(tokens: list[str]) -> tuple:
                         raise ValueError("Expected alias after 'as'")
                 if len(field_tokens) == 1:
                     field_path, default_alias = _quoted_field(field_tokens[0])
+                    if alias is None:
+                        derived_names[len(fields)] = field_path
                     fields.append(("field", field_path, alias or default_alias))
                 else:
                     expression = " ".join(field_tokens)
@@ -526,6 +545,7 @@ def parse_query_structure(tokens: list[str]) -> tuple:
         raise ValueError("Expected field list after 'select'")
     if expecting_field:
         raise ValueError("Expected field name after comma")
+    fields = _distinct_column_names(fields, derived_names)
     from_path = None
     if i < len(tokens) and tokens[i].lower() == "from":
         i += 1

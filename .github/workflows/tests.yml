@@ -32,5 +32,9 @@ jobs:
     - name: Test with pytest
       run: |
         pytest --cov=jonq tests
+    - name: Check CLI results against installed package metadata
+      run: |
+        python -m pip inspect --local > "$RUNNER_TEMP/installed.json"
+        python tests/check_real_data.py pip "$RUNNER_TEMP/installed.json"
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v3

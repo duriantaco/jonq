@@ -13,7 +13,9 @@ from jonq.constants import (
     FUZZY_MAX_RESULTS,
     ERROR_SAMPLE_SIZE,
 )
-from jonq.parser import _QUOTED_KEY, decode_quoted_key, parse_expression, parse_path, resolve_from_path
+from jonq.parser import (
+    _QUOTED_KEY, aggregate_operand, decode_quoted_key, parse_expression, parse_path, resolve_from_path,
+)
 from jonq.query_parser import parse_condition_string
 from jonq.tokenizer import TokenType, tokenize_with_lexer
 
@@ -112,7 +114,7 @@ def _available_fields(data, prefix: str = "", depth: int = 0):
             yield from _available_fields(value, array_field, depth + 1)
 
 
-def _contains_field(data, elements) -> bool:
+def _contains_field(data, elements, has_items: dict[int, bool]) -> bool:
     if not elements:
         return True
     element, *remaining = elements
@@ -121,11 +123,16 @@ def _contains_field(data, elements) -> bool:
             return False
         data = data[element.value]
     if element.type == PathType.FIELD:
-        return _contains_field(data, remaining)
+        return _contains_field(data, remaining, has_items)
     # Validate the array's shape even if the queried index is absent in this row.
-    return isinstance(data, list) and (
-        not remaining or any(_contains_field(item, remaining) for item in data)
-    )
+    if not isinstance(data, list):
+        return False
+    if not remaining:
+        return True
+    # The suffix length identifies this array within the path, even for nested arrays.
+    position = len(remaining)
+    has_items[position] = has_items.get(position, False) or bool(data)
+    return any(_contains_field(item, remaining, has_items) for item in data)
 
 
 def _best_field_suggestion(
@@ -239,7 +246,7 @@ def _expression_fields(expression):
     elif expression.type == ExprType.AGGREGATION:
         for argument in expression.args or ():
             if argument != "*":
-                yield from _expression_fields(parse_expression(argument))
+                yield from _expression_fields(aggregate_operand(argument))
     else:
         for argument in expression.args or ():
             if isinstance(argument, Expression):
@@ -254,12 +261,15 @@ def _field_refs_from_compiled(compiled) -> tuple[list[str], list[str], dict[str,
         aliases[alias] = kind != "field" or alias != values[0]
         if kind == "field":
             refs.append(values[0])
-        elif kind in {"count_distinct", "aggregation", "function"}:
+        elif kind == "aggregation":
+            if values[-1] != "*":
+                refs.extend(_expression_fields(aggregate_operand(values[-1])))
+        elif kind in {"count_distinct", "function"}:
             refs.append(values[-1])
         elif kind == "expression":
             refs.extend(_expression_fields(parse_expression(values[0])))
 
-    refs.extend(compiled.group_by or ())
+    refs.extend(key for key in compiled.group_by or () if key not in aliases)
     if compiled.order_by and compiled.order_by not in aliases:
         refs.append(compiled.order_by)
     refs.extend(_predicate_fields(compiled.predicate))
@@ -305,6 +315,12 @@ def _format_query_repair_message(
         lines.append(f"Run `jonq {shlex.quote(json_file)}` to inspect fields and samples.")
 
     return "\n".join(lines)
+
+
+def own_check_message(stderr: str) -> str | None:
+    """Return the message of a check in the generated filter, which raises "jonq: ..." for the user."""
+    match = re.search(r"jq: error \(at .*?\): jonq: (.+)", stderr, re.DOTALL)
+    return match.group(1).strip() if match else None
 
 
 class JonqError(Exception):
@@ -358,6 +374,10 @@ class ErrorAnalyzer:
             return None
 
     def analyze_jq_error(self, stderr):
+        message = own_check_message(stderr)
+        if message:
+            return JonqError(message)
+
         if "Cannot iterate over null" in stderr:
             return self._analyze_null_iteration_error(stderr)
 
@@ -497,6 +517,7 @@ def validate_query_against_batches(
         return None
     source = resolve_from_path(query.from_path) if query.from_path else None
     available: dict[str, None] = {}
+    has_items: dict[str, dict[int, bool]] = {ref: {} for ref in expected}
     for data in batches:
         if not expected:
             break
@@ -513,7 +534,7 @@ def validate_query_against_batches(
                 first.type == PathType.ARRAY and not first.value
             )
             candidates = [rows] if root_selector else rows
-            if any(_contains_field(row, elements) for row in candidates):
+            if any(_contains_field(row, elements, has_items[ref]) for row in candidates):
                 del expected[ref]
         if not expected:
             break
@@ -523,6 +544,10 @@ def validate_query_against_batches(
                 if len(available) == 120:
                     break
 
+    # Only after all batches can we tell which arrays never exposed a child schema.
+    for ref, arrays in has_items.items():
+        if False in arrays.values():
+            expected.pop(ref, None)
     if not available:
         expected.clear()
     if not expected and not bad_having:

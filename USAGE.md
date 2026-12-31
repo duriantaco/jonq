@@ -180,6 +180,7 @@ jonq large.json "select id, name if active = true" --stream
 ```
 
 It rejects global operations such as aggregation, grouping, sorting, distinct, and limit because those require the full input.
+Use batch mode for `from [1].orders`. Streaming supports indices within each row, such as `from [].orders[0].items`.
 
 ## Debugging Queries
 

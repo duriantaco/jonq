@@ -42,6 +42,11 @@ Use dot notation to access nested fields:
 select name, profile.age, profile.address.city
 ```
 
+A nested field is named after its last key, so the query above returns
+`name`, `age`, and `city`. When two selected fields would share a name, a
+nested field keeps its full path instead. `select id, user.id` returns `id`
+and `user.id`. If names still match, rename one with `as`.
+
 #### Array Elements
 Use square brackets to access array elements:
 ```bash
@@ -56,6 +61,15 @@ select order_id, item, price from [].orders if price > 800
 select type, name from products
 ```
 
+jonq reports an error when the input has no array at the `from` path, for
+example when the path is misspelled or points to an object. When the input is
+an array of records, start the path with `[]`, as in `from [].orders`. Records
+without the child array are skipped.
+
+File validation checks child fields whenever at least one child exists.
+If every child array is empty, jonq can check the array name but cannot
+verify the spelling of its child fields.
+
 For a root array, use `from []` to select both a parent field and values from
 one child array.
 
@@ -63,11 +77,22 @@ one child array.
 select name, orders[].item as ordered_item from []
 ```
 
+Each order produces one row. A parent with no orders produces no rows.
+An order without an `item` still produces a row with a null `ordered_item`.
 In a mixed parent and child projection, filters apply to the parent. To
 filter by child fields, select the child rows with `from [].orders`. Query
 independent child arrays separately. Selecting an indexed value such as
 `orders[0].item` or an aggregate such as `count(orders)` keeps one row per
 parent.
+
+A filter on a child path keeps each parent row once when any child value
+matches. `not` negates that test, so the second query keeps parents with no
+`urgent` tag, including parents with no tags.
+
+```sql
+select id if tags[] = 'urgent'
+select id if not tags[] = 'urgent'
+```
 
 #### Fields with Special Characters
 Use quotes for fields with spaces or special characters:
@@ -89,6 +114,9 @@ select name, city if city = 'New York'
 ```
 
 In an ordered comparison using `>`, `<`, `>=`, or `<=`, a numeric literal requires the other operand to be a JSON number. For example, `age > 30` can match `35` but skips `"35"`, `null`, and missing ages.
+
+When comparing two fields, both values must be numbers or both must be
+strings. `items[].price > items[].cap` compares each item's own price and cap.
 
 ### Supported Operators
 
@@ -196,7 +224,13 @@ select name, age sort age desc 5
 ```
 
 ## Aggregation Functions
-jonq supports the following aggregation functions:
+Selecting only aggregates gives one summary of the filtered rows. With
+`group by`, each group gets its own summary. Alongside row fields, aggregates
+read arrays within that row. For example, `select id, sum(orders[].price) as total`
+returns one total per parent. Use `select sum(price) as total from [].orders`
+for one total across all orders.
+
+With no numeric inputs, `sum` returns zero and `avg` returns null.
 
 ### count
 Count the number of items:
@@ -204,9 +238,12 @@ Count the number of items:
 select count(*) as user_count
 select count(orders) as orders_count
 ```
+`count(*)` counts rows. `count(field)` counts rows where the field is present and not null.
+Alongside a row field, `select id, count(orders) as n` counts the orders
+in each row. `count(orders[].price)` counts only orders with a non-null price.
 
 ### count(distinct)
-Count unique values:
+Count unique non-null values. Both `false` and `0` count and are distinct.
 ```bash
 select count(distinct city) as unique_cities
 select count(distinct status) as status_count
@@ -217,7 +254,13 @@ Calculate the sum of numeric values:
 ```bash
 select sum(age) as total_age
 select sum(price) as total_sales from [].orders
+select sum(price * qty) as revenue from [].orders
 ```
+An aggregate can take a calculation on each row. A row where an operand is
+missing or null is skipped. To calculate with two fields from the same child
+row, select those rows with `from` and use the field names relative to that source.
+jonq rejects calculations that would pair every value from one child array
+with every value from another.
 
 ### avg
 Calculate the average of numeric values:
@@ -238,6 +281,14 @@ Find the minimum value:
 ```bash
 select min(age) as youngest
 select min(price) as lowest_price from [].orders
+```
+
+`min` and `max` use the numbers in a column. A column with no numbers is
+compared as text. For chronological results, normalize timestamps to a
+common UTC format such as `YYYY-MM-DDTHH:MM:SSZ`.
+
+```bash
+select team, max(closed_at) as last_closed group by team
 ```
 
 ## String Functions
@@ -444,4 +495,6 @@ select name, age if age is not null
 The `--stream` CLI flag supports row-wise queries over root-array JSON. It is
 compatible with field selection, expressions, and `if` filters. It rejects
 aggregations, `group by`, `sort`, `distinct`, and `limit` because those require
-global input state.
+global input state. A root index such as `from [1].orders` also needs batch
+mode. An index within each row, as in `from [].orders[0].items`, works in
+streaming mode.

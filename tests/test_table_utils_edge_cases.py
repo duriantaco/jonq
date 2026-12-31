@@ -1,4 +1,7 @@
 import json
+
+import pytest
+
 from jonq.table_utils import (
     json_to_table,
     render_table,
@@ -150,6 +153,20 @@ class TestJsonToTable:
     def test_array_of_scalars(self):
         result = json_to_table("[1, 2, 3]")
         assert result == "[1, 2, 3]"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '[{"id": 1}, 42]',
+            '[42, {"id": 1}]',
+            '[{"id": 1}, "str"]',
+            '[{"id": 1}, null]',
+            '[{"id": 1}, [2], {"id": 3}]',
+            '[{"id": 1}, {"id": 2}, false]',
+        ],
+    )
+    def test_mixed_array_returns_original_json(self, text):
+        assert json_to_table(text) == text
 
     def test_empty_object_in_array(self):
         result = json_to_table("[{}]")

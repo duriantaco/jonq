@@ -1,6 +1,5 @@
 import csv
 import io
-from pathlib import Path
 
 import pytest
 from unittest.mock import patch, AsyncMock
@@ -26,18 +25,26 @@ def test_main_with_from_clause(tmp_path, capsys):
     assert "Software" in captured.out
 
 
-def test_main_summarizes_alerts_in_mixed_ndjson(capsys):
-    source = Path(__file__).parent / "json_test_files" / "suricata_eve.ndjson"
+def test_main_summarizes_orders_in_mixed_ndjson(tmp_path, capsys):
+    source = tmp_path / "events.ndjson"
+    source.write_text(
+        '{"event_type":"view","page":"home"}\n'
+        '{"event_type":"order","product":{"id":900002}}\n'
+        '{"event_type":"order","product":{"id":900001}}\n'
+        '{"event_type":"view","page":"checkout"}\n'
+        '{"event_type":"order","product":{"id":900001}}\n',
+        encoding="utf-8",
+    )
     query = (
-        "select alert.signature_id as signature_id, count(*) as total_alerts "
-        "where event_type = 'alert' group by alert.signature_id sort total_alerts desc"
+        "select product.id as product_id, count(*) as total_orders "
+        "where event_type = 'order' group by product.id sort total_orders desc"
     )
 
     main([str(source), query, "--ndjson", "--format", "csv"])
 
     assert list(csv.DictReader(io.StringIO(capsys.readouterr().out))) == [
-        {"signature_id": "900001", "total_alerts": "2"},
-        {"signature_id": "900002", "total_alerts": "1"},
+        {"product_id": "900001", "total_orders": "2"},
+        {"product_id": "900002", "total_orders": "1"},
     ]
 
 

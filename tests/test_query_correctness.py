@@ -27,10 +27,10 @@ def test_null_fallbacks_preserve_false():
 
 def test_quoted_dotted_path_selects_literal_key(tmp_path):
     source = tmp_path / "input.json"
-    source.write_text(json.dumps([{"id.orig_h": "192.0.2.1", "id": {"orig_h": "192.0.2.2"}}]))
+    source.write_text(json.dumps([{"item.sku_id": "A.12.8", "item": {"sku_id": "A.12.9"}}]))
 
-    assert query(source, 'select "id.orig_h" as source, id.orig_h as nested') == [
-        {"source": "192.0.2.1", "nested": "192.0.2.2"}
+    assert query(source, 'select "item.sku_id" as source, item.sku_id as nested') == [
+        {"source": "A.12.8", "nested": "A.12.9"}
     ]
 
 

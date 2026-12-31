@@ -17,7 +17,7 @@ def json_to_table(json_text, *, color=False, max_width=None):
     if not isinstance(data, list) or not data:
         return json_text
 
-    if not isinstance(data[0], dict):
+    if not all(isinstance(row, dict) for row in data):
         return json_text
 
     return render_table(data, color=color, max_width=max_width)

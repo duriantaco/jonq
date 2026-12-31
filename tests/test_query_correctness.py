@@ -209,3 +209,221 @@ def test_adjacent_field_paths_require_a_comma():
 def test_where_rejects_unsupported_unquoted_calculations(condition):
     with pytest.raises(ValueError, match="field path or literal"):
         compile_query(f"select name where {condition}")
+
+
+@pytest.mark.parametrize("projection", ["v / sum(v) as share", "sum(v) as total", "max(v) as high", "avg(v) as mean"])
+def test_row_level_aggregates_reject_scalar_values_instead_of_returning_them(projection):
+    with pytest.raises(ValueError, match=r"calculated within each row.*Use group by"):
+        query([{"v": 1}, {"v": 3}], f"select v, {projection}")
+
+
+def test_row_level_aggregates_still_read_each_rows_array_and_treat_missing_as_empty():
+    rows = [{"name": "A", "v": [1, 3]}, {"name": "B"}]
+    assert query(rows, "select name, sum(v) as total, max(v) as high") == [
+        {"name": "A", "total": 4, "high": 3},
+        {"name": "B", "total": 0, "high": None},
+    ]
+    assert query([{"v": 1}, {"v": 3}], "select sum(v) as total") == {"total": 4}
+
+
+ROWS_AB = [{"a": 1, "b": 1}, {"a": 1, "b": 2}, {"a": 2, "b": 1}, {"a": 2, "b": None}]
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("not a = 1 and b = 1", [(2, 1)]),
+        ("b = 1 and not a = 1", [(2, 1)]),
+        ("not (a = 1 and b = 1)", [(1, 2), (2, 1), (2, None)]),
+        ("not a = 1 or b = 2", [(1, 2), (2, 1), (2, None)]),
+        ("a between 1 and 1 and b = 2", [(1, 2)]),
+        ("b = 2 and a between 1 and 1", [(1, 2)]),
+        ("not a between 2 and 3 and b = 1", [(1, 1)]),
+        ("a = 2 and b is null", [(2, None)]),
+    ],
+)
+def test_not_binds_tighter_than_and(condition, expected):
+    rows = query(ROWS_AB, f"select a, b where {condition}")
+    assert [(row["a"], row["b"]) for row in rows] == expected
+
+
+NAMES = ["Al", "xAl", "Alx", "abc", "ac", "a\nc", "a.b", "ab", "a(b", "a\\b", 'say "hi"', 12, None, ["Al"]]
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("Al", ["Al"]),
+        ("Al%", ["Al", "Alx"]),
+        ("%Al", ["Al", "xAl"]),
+        ("a%c", ["abc", "ac", "a\nc"]),
+        ("%.%", ["a.b"]),
+        ("a(b", ["a(b"]),
+        ("a\\\\b", ["a\\b"]),
+        ('%"hi"', ['say "hi"']),
+        ("1%", [12]),
+        ("%", ["Al", "xAl", "Alx", "abc", "ac", "a\nc", "a.b", "ab", "a(b", "a\\b", 'say "hi"', 12]),
+    ],
+)
+def test_like_matches_the_whole_value_with_percent_wildcards(pattern, expected):
+    rows = [{"n": name} for name in NAMES]
+    literal = "'" + pattern.replace("'", "\\'") + "'"
+    assert [row["n"] for row in query(rows, f"select n where n like {literal}")] == expected
+
+
+TAGGED = [
+    {"id": 1, "tags": ["a", "a", "b"], "scores": ["high", 5], "items": [{"p": 5}, {"p": 20}, {"p": 30}]},
+    {"id": 2, "tags": ["b"], "scores": [40, 50], "items": [{"p": 1}]},
+    {"id": 3},
+]
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ("tags[] = 'a'", [1]),
+        ("not tags[] = 'a'", [2, 3]),
+        ("tags[] = 'a' and tags[] = 'b'", [1]),
+        ("tags[] in ('a', 'b')", [1, 2]),
+        ("tags[] like 'a%'", [1]),
+        ("scores[] > 30", [2]),
+        ("scores[] between 45 and 60", [2]),
+        ("items[].p > 10", [1]),
+    ],
+)
+def test_array_conditions_select_each_row_once_when_any_element_matches(condition, expected):
+    assert [row["id"] for row in query(TAGGED, f"select id where {condition}")] == expected
+
+
+def test_array_condition_counts_rows_not_matching_elements():
+    assert query(TAGGED, "select count(*) as n where tags[] = 'a'") == {"n": 1}
+
+
+def test_colliding_nested_fields_keep_their_full_paths():
+    rows = [{"id": 1, "title": "t", "user": {"id": 99}, "a": {"x": 1}, "b": {"x": 2}}]
+
+    assert query(rows, "select id, title, user.id") == [{"id": 1, "title": "t", "user.id": 99}]
+    assert query(rows, "select a.x, b.x") == [{"a.x": 1, "b.x": 2}]
+    assert query(rows, "select a.x, title") == [{"x": 1, "title": "t"}]
+
+
+@pytest.mark.parametrize("projection", ["id, id", "id, user.id as id", "a.x, a.x"])
+def test_duplicate_column_names_ask_for_an_alias(projection):
+    with pytest.raises(ValueError, match="both named .* Rename one with 'as'"):
+        compile_query(f"select {projection}")
+
+
+ISSUES = [
+    {"team": "a", "closed_at": "2024-01-02", "items": [{"p": 1}, {"p": None}]},
+    {"team": "a", "closed_at": None, "items": [{"p": 2}]},
+    {"team": "b", "items": []},
+]
+
+
+def test_count_of_a_field_skips_missing_and_null_values():
+    assert query(ISSUES, "select count(*) as rows, count(closed_at) as closed") == {"rows": 3, "closed": 1}
+    assert query(ISSUES, "select team, count(closed_at) as closed group by team") == [
+        {"team": "a", "closed": 1},
+        {"team": "b", "closed": 0},
+    ]
+    assert query(ISSUES, "select count(p) as priced from [].items") == {"priced": 2}
+
+
+def test_count_of_a_child_field_beside_row_fields_skips_null_values():
+    assert query(ISSUES, "select team, count(items[].p) as priced") == [
+        {"team": "a", "priced": 1},
+        {"team": "a", "priced": 1},
+        {"team": "b", "priced": 0},
+    ]
+
+
+def test_grouped_aggregates_over_array_fields_use_every_element():
+    rows = [{"g": 1, "s": [1, 3]}, {"g": 1, "s": [5]}, {"g": 1, "s": None}, {"g": 2, "s": 7}]
+
+    assert query(rows, "select g, sum(s) as total, avg(s) as mean, min(s) as lo, max(s) as hi group by g") == [
+        {"g": 1, "total": 9, "mean": 3, "lo": 1, "hi": 5},
+        {"g": 2, "total": 7, "mean": 7, "lo": 7, "hi": 7},
+    ]
+
+
+EVENTS = [
+    {"team": "a", "at": "2024-01-02T00:00:00Z", "seen": ["2023-05-01", "2024-02-01"]},
+    {"team": "a", "at": "2025-03-01T00:00:00Z", "seen": ["2022-01-01"]},
+    {"team": "b", "at": None, "seen": []},
+]
+
+
+def test_min_and_max_order_strings_when_a_column_has_no_numbers():
+    assert query(EVENTS, "select min(at) as first, max(at) as last") == {
+        "first": "2024-01-02T00:00:00Z",
+        "last": "2025-03-01T00:00:00Z",
+    }
+    assert query(EVENTS, "select team, max(at) as last, min(seen) as first_seen group by team") == [
+        {"team": "a", "last": "2025-03-01T00:00:00Z", "first_seen": "2022-01-01"},
+        {"team": "b", "last": None, "first_seen": None},
+    ]
+    assert query(EVENTS, "select team, max(seen) as last_seen") == [
+        {"team": "a", "last_seen": "2024-02-01"},
+        {"team": "a", "last_seen": "2022-01-01"},
+        {"team": "b", "last_seen": None},
+    ]
+    assert query({"rows": EVENTS}, "select max(at) as last from rows") == {"last": "2025-03-01T00:00:00Z"}
+
+
+def test_min_and_max_prefer_numbers_over_strings():
+    rows = [{"v": 3}, {"v": "n/a"}, {"v": 10}]
+    assert query(rows, "select min(v) as lo, max(v) as hi") == {"lo": 3, "hi": 10}
+
+
+ORDERS = [
+    {"g": "a", "price": 5, "qty": 7, "items": [{"p": 2, "q": 3}]},
+    {"g": "a", "price": 1, "qty": None, "items": [{"p": 1, "q": None}]},
+    {"g": "b", "price": None, "items": []},
+]
+
+
+def test_aggregates_compute_an_expression_for_each_row():
+    assert query(ORDERS, "select sum(price * qty) as total, sum(price * 2) as doubled, count(price * qty) as n") == {
+        "total": 35,
+        "doubled": 12,
+        "n": 1,
+    }
+    assert query(ORDERS, "select g, sum(price * 2) as s, avg(price + 1) as m, max(price * 10) as hi group by g") == [
+        {"g": "a", "s": 12, "m": 4, "hi": 50},
+        {"g": "b", "s": 0, "m": None, "hi": None},
+    ]
+    assert query(ORDERS, "select sum(items[].p * 2) as s") == {"s": 6}
+    assert query(ORDERS, "select sum(p * q) as s from [].items") == {"s": 6}
+
+
+@pytest.mark.parametrize(
+    ("projection", "message"),
+    [
+        ("sum(max(price)) as s", r"sum\(max\(price\)\) nests one aggregate"),
+        ("sum(items[].p * items[].q) as s", "pair every value of one array"),
+    ],
+)
+def test_aggregate_operands_that_cannot_be_computed_fail(projection, message):
+    with pytest.raises(ValueError, match=message):
+        compile_query(f"select {projection}")
+
+
+@pytest.mark.parametrize(
+    ("data", "query_text", "message"),
+    [
+        ({"orders": {"a": {"p": 1}}}, "select p from orders", "needs an array of rows, but the value there is object"),
+        ({"orders": [{"p": 1}]}, "select p from order", "from order found no value at that path"),
+        ([{"items": [{"p": 1}]}], "select p from items", r"Use from \[\]\.items to read it from each element"),
+        ({"items": [{"p": 1}]}, "select p from []", "needs an array input, but the input is object"),
+        ({"name": "a", "orders": [{"item": "x"}]}, "select name, orders[].item from []", "needs an array input"),
+    ],
+)
+def test_from_paths_without_an_array_in_the_input_fail(data, query_text, message):
+    with pytest.raises(ValueError, match=message):
+        query(data, query_text)
+
+
+def test_from_paths_skip_rows_without_the_child_array():
+    rows = [{"items": [{"p": 1}]}, {"other": True}, {"items": None}, {"items": [{"p": 2}]}]
+    assert query(rows, "select p from [].items") == [{"p": 1}, {"p": 2}]
+    assert query({"data": {"rows": [{"p": 1}]}}, "select p from data.rows") == [{"p": 1}]

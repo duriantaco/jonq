@@ -16,6 +16,10 @@
 - Streaming reads local root-array JSON incrementally and still checks referenced fields. The CLI stages JSON, JSONL, and raw results on disk until processing succeeds.
 
 ### Fixed
+- Keep nested calculations on the same child row. Count each matching parent once and apply filters before grouping.
+- Skip missing and null inputs in aggregates. Keep zero and false in counts. Support calculated group keys and text dates in min and max.
+- Keep both values when selected paths share a last key. Report ambiguous columns, invalid expressions and missing source arrays.
+- Reject root array indices in streaming mode so each chunk cannot return a different row for the same index.
 - Preserve `false` and quoted keys in jq queries. Apply filters, sorting, and limits to the intended rows, and compare numeric thresholds against JSON numbers.
 - Keep query diagnostics on stderr and suggest repairs using the original input path or stdin. Repairs change field references and preserve literal values. Preserve raw value whitespace and clear stale CSV exports after successful empty queries.
 - Read complete jq output, handle subprocess errors, and preserve valid JSON when combining streamed chunks.

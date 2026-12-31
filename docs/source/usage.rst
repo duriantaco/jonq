@@ -427,6 +427,13 @@ Aggregation Functions
 
 Summarize data with built-in functions: ``sum``, ``avg``, ``count``, ``max``, ``min``.
 
+Use ``select sum(price * qty) as total from [].orders`` for a total across
+orders. An order with a missing or null operand contributes no value.
+For a total per parent, use ``select id, sum(orders[].price) as total``.
+
+``count(*)`` counts rows. ``count(field)`` and ``count(distinct field)``
+skip null and missing values. Zero and false are distinct values.
+
 - **Sum:**
 
   .. code-block:: bash
@@ -769,6 +776,7 @@ For big JSON files, use streaming mode:
 - **Input:** Reads the array incrementally, including during field validation. An individual large record can still use substantial memory.
 - **Output:** JSON, JSONL, and raw CLI results are staged on disk until processing succeeds. CSV, table, and YAML output are assembled in memory.
 - **Scope:** Streaming supports row-wise queries only. It rejects aggregations, ``group by``, ``sort``, ``distinct``, and ``limit`` because those need the full input.
+- **Indices:** Use batch mode for a root index such as ``from [1].orders``. Streaming supports an index within each row, such as ``from [].orders[0].items``.
 
 Tips and Tricks
 ----------------

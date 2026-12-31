@@ -398,6 +398,7 @@ jonq large.json "select id, name if active = true" --stream
 Field checks still run before execution. The CLI stages JSON, JSONL, and raw results on disk and publishes them after successful processing. CSV, table, YAML, and Python API results are assembled in memory. An individual large record can still use substantial memory.
 
 Streaming is for row-wise queries. It intentionally rejects queries that require global input state, including `group by`, `sort`, `distinct`, `limit`, `count`, `sum`, `avg`, `min`, `max`, and `count(distinct ...)`.
+Use batch mode for a root index like `from [1].orders`. You can still index a child array within each row.
 
 Watch mode reruns a query when a file changes:
 

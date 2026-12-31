@@ -17,6 +17,18 @@ from jonq.utils import _split_top_level
 
 
 _QUOTED_KEY = re.compile(r'"(?:[^"\\]|\\.)*"' r"|'(?:[^'\\]|\\.)*'")
+_FIELD_TOKEN = re.compile(rf"(?:{_QUOTED_KEY.pattern}|[\w.\[\]-])+")
+_SCALAR_FUNCTIONS = {
+    "upper", "lower", "length", "round", "abs", "ceil", "floor",
+    "int", "float", "str", "string", "to_number", "to_string",
+    "keys", "values", "type", "trim", "reverse", "sort", "unique",
+    "flatten", "not_null", "to_entries", "from_entries",
+    "todate", "fromdate", "date", "timestamp",
+    "ltrim", "rtrim", "tojson", "fromjson",
+}
+_MULTI_ARG_FUNCTIONS = {"coalesce", "if_null"}
+_AGGREGATE_FUNCTIONS = {"count", "sum", "avg", "min", "max"}
+
 _PATH_PARTS = re.compile(_QUOTED_KEY.pattern + r"|\.")
 
 
@@ -111,35 +123,38 @@ def resolve_from_path(from_path: str) -> Path:
     return Path(elements)
 
 
+def _expression_syntax(s: str) -> str:
+    """Hide quoted text from operator searches while preserving string offsets."""
+    return _QUOTED_KEY.sub(lambda m: "_" * len(m.group()), s)
+
+
 def _split_args(s: str) -> list[str]:
     args = []
     depth = 0
-    current = []
-    in_sq = in_dq = False
-    for ch in s:
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-        elif ch == '"' and not in_sq:
-            in_dq = not in_dq
-        elif ch == '(' and not in_sq and not in_dq:
+    start = 0
+    for i, ch in enumerate(_expression_syntax(s)):
+        if ch == "(":
             depth += 1
-        elif ch == ')' and not in_sq and not in_dq:
+        elif ch == ")":
             depth -= 1
-        elif ch == ',' and depth == 0 and not in_sq and not in_dq:
-            args.append(''.join(current).strip())
-            current = []
-            continue
-        current.append(ch)
-    if current:
-        args.append(''.join(current).strip())
+            if depth < 0:
+                raise ValueError("Unexpected closing parenthesis in function argument")
+        elif ch == "," and depth == 0:
+            args.append(s[start:i].strip())
+            start = i + 1
+    if depth:
+        raise ValueError("Unclosed parenthesis in function argument")
+    if s:
+        args.append(s[start:].strip())
     return args
 
 
 def _parse_case_expression(expr_str: str) -> Expression:
     """Parse CASE WHEN cond THEN val [WHEN ...] [ELSE val] END into a CASE expression."""
     body = expr_str[4:].strip()  # strip leading 'case'
-    if body.lower().endswith("end"):
-        body = body[:-3].strip()
+    if not body.lower().endswith(" end"):
+        raise ValueError("CASE requires END")
+    body = body[:-3].strip()
 
     whens = []
     else_val = None
@@ -152,7 +167,7 @@ def _parse_case_expression(expr_str: str) -> Expression:
             remaining = remaining[5:]
             then_pos = _find_keyword(remaining, "then")
             if then_pos == -1:
-                break
+                raise ValueError("CASE WHEN requires THEN")
             cond_str = remaining[:then_pos].strip()
             remaining = remaining[then_pos + 4:].strip()
             next_when = _find_keyword(remaining, "when")
@@ -163,6 +178,8 @@ def _parse_case_expression(expr_str: str) -> Expression:
             if next_else != -1:
                 end_pos = min(end_pos, next_else)
             val_str = remaining[:end_pos].strip()
+            if not cond_str or not val_str:
+                raise ValueError("CASE WHEN needs a condition and a result")
             whens.append((cond_str, val_str))
             remaining = remaining[end_pos:]
         elif lower.startswith("else "):
@@ -171,39 +188,25 @@ def _parse_case_expression(expr_str: str) -> Expression:
         else:
             break
 
+    if not whens or (remaining and else_val is None):
+        raise ValueError("CASE requires WHEN and THEN")
     return Expression(ExprType.CASE, else_val, whens)
 
 
 def _find_keyword(s: str, keyword: str) -> int:
-    pattern = re.compile(r'\b' + keyword + r'\b', re.IGNORECASE)
-    in_sq = in_dq = False
-    for m in pattern.finditer(s):
-        pos = m.start()
-        in_sq = in_dq = False
-        for ch in s[:pos]:
-            if ch == "'" and not in_dq:
-                in_sq = not in_sq
-            elif ch == '"' and not in_sq:
-                in_dq = not in_dq
-        if not in_sq and not in_dq:
-            return pos
-    return -1
+    match = re.search(r"\b" + keyword + r"\b", _expression_syntax(s), re.IGNORECASE)
+    return match.start() if match else -1
 
 
 def _strip_outer_expr_parens(expr_str: str) -> str:
     expr_str = expr_str.strip()
     while expr_str.startswith("(") and expr_str.endswith(")"):
         depth = 0
-        in_sq = in_dq = False
         wraps = True
-        for i, ch in enumerate(expr_str):
-            if ch == "'" and not in_dq:
-                in_sq = not in_sq
-            elif ch == '"' and not in_sq:
-                in_dq = not in_dq
-            elif ch == "(" and not in_sq and not in_dq:
+        for i, ch in enumerate(_expression_syntax(expr_str)):
+            if ch == "(":
                 depth += 1
-            elif ch == ")" and not in_sq and not in_dq:
+            elif ch == ")":
                 depth -= 1
                 if depth == 0 and i != len(expr_str) - 1:
                     wraps = False
@@ -214,99 +217,69 @@ def _strip_outer_expr_parens(expr_str: str) -> str:
     return expr_str
 
 
-def _find_top_level_operator(expr_str: str, operators: list[str]):
+def _find_top_level_operator(syntax: str, operators: list[str]):
     depth = 0
-    in_sq = in_dq = False
-    i = len(expr_str) - 1
-    while i >= 0:
-        ch = expr_str[i]
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-        elif ch == '"' and not in_sq:
-            in_dq = not in_dq
-        elif ch == ")" and not in_sq and not in_dq:
+    for i in range(len(syntax) - 1, -1, -1):
+        ch = syntax[i]
+        if ch == ")":
             depth += 1
-        elif ch == "(" and not in_sq and not in_dq:
+        elif ch == "(":
             depth -= 1
-        elif depth == 0 and not in_sq and not in_dq:
-            for op in operators:
-                if op == "||":
-                    for pat in (" || ", "||"):
-                        start = i - len(pat) + 1
-                        if start >= 0 and expr_str[start : i + 1] == pat:
-                            return start, op
-                else:
-                    pat = f" {op} "
-                    start = i - len(pat) + 1
-                    if start >= 0 and expr_str[start : i + 1] == pat:
-                        return start, op
-        i -= 1
+        elif depth == 0:
+            if "||" in operators and syntax.startswith("||", i):
+                return i, "||"
+            if ch in operators and syntax[i - 1:i + 2] == f" {ch} ":
+                return i, ch
     return None, None
 
 
 def parse_expression(expr_str: str) -> Expression:
     expr_str = _strip_outer_expr_parens(expr_str)
+    if not expr_str:
+        raise ValueError("Expected an expression")
 
     if expr_str.lower().startswith("case "):
         return _parse_case_expression(expr_str)
 
+    syntax = _expression_syntax(expr_str)
     for operators in (["||", "+", "-"], ["*", "/", "%"]):
-        op_index, op = _find_top_level_operator(expr_str, operators)
+        op_index, op = _find_top_level_operator(syntax, operators)
         if op_index is not None:
-            pat_len = len(op)
-            if op == "||":
-                if expr_str.startswith(" || ", op_index):
-                    pat_len = 4
-                elif expr_str.startswith("||", op_index):
-                    pat_len = 2
-            else:
-                pat_len = len(f" {op} ")
             left = expr_str[:op_index].rstrip()
-            right = expr_str[op_index + pat_len :].lstrip()
+            right = expr_str[op_index + len(op):].lstrip()
             return Expression(
                 ExprType.OPERATION,
                 "+" if op == "||" else op,
                 [parse_expression(left), parse_expression(right)],
             )
 
-    agg_match = re.match(r"(\w+)\s*\(", expr_str)
-    if agg_match:
-        func = agg_match.group(1).lower()
-        start = agg_match.end() - 1
-        depth = 0
-        end = start
-        for j in range(start, len(expr_str)):
-            if expr_str[j] == '(':
-                depth += 1
-            elif expr_str[j] == ')':
-                depth -= 1
-                if depth == 0:
-                    end = j
-                    break
-        arg = expr_str[start + 1:end].strip()
-
-        if func in {"coalesce", "if_null"}:
-            args = _split_args(arg)
-            if not args or any(not item for item in args):
-                raise ValueError(f"{func} requires nonempty arguments")
+    call = re.fullmatch(r"(\w+)\s*\((.*)\)", expr_str, re.DOTALL)
+    if call:
+        func = call.group(1).lower()
+        args = _split_args(call.group(2).strip())
+        if not args or any(not item for item in args):
+            raise ValueError(f"{func} requires nonempty arguments")
+        if func in _MULTI_ARG_FUNCTIONS:
             if func == "if_null" and len(args) != 2:
                 raise ValueError("if_null requires two arguments")
             return Expression(ExprType.FUNCTION, func, [
                 parse_expression(a) for a in args
             ])
-        if func in ["sum", "avg", "min", "max", "count"]:
-            return Expression(ExprType.AGGREGATION, func, [arg.strip()])
-        if func in [
-            "upper", "lower", "length", "round", "abs", "ceil", "floor",
-            "int", "float", "str", "string", "to_number", "to_string",
-            "keys", "values", "type", "trim", "reverse", "sort", "unique",
-            "flatten", "not_null", "to_entries", "from_entries",
-            "todate", "fromdate", "date", "timestamp",
-            "ltrim", "rtrim", "tojson", "fromjson",
-        ]:
-            return Expression(
-                ExprType.FUNCTION, func, [Expression(ExprType.FIELD, arg.strip())]
-            )
+        if len(args) != 1:
+            raise ValueError(f"{func} requires one argument")
+        arg = args[0]
+        if func in _AGGREGATE_FUNCTIONS:
+            # Validate the operand but keep its spelling for aggregate path resolution.
+            if func != "count" or arg != "*":
+                parse_expression(arg)
+            return Expression(ExprType.AGGREGATION, func, [arg])
+        if func in _SCALAR_FUNCTIONS:
+            operand = parse_expression(arg)
+            if operand.type == ExprType.LITERAL:
+                # Scalar functions also accept quoted field names and numeric keys.
+                operand = Expression(ExprType.FIELD, arg)
+            return Expression(ExprType.FUNCTION, func, [operand])
+        raise ValueError(f"Unknown function '{func}'")
 
     _NUM_RE = re.compile(
         r"""
@@ -324,7 +297,16 @@ def parse_expression(expr_str: str) -> Expression:
             expr_str = json.dumps(decode_quoted_key(expr_str))
         return Expression(ExprType.LITERAL, expr_str)
 
+    if expr_str == "-" or not _FIELD_TOKEN.fullmatch(expr_str):
+        raise ValueError(f"Invalid expression {expr_str!r}")
     return Expression(ExprType.FIELD, expr_str)
+
+
+def aggregate_operand(arg: str) -> Expression:
+    """Quoted names identify fields. Unquoted numbers and null are constants."""
+    if _QUOTED_KEY.fullmatch(arg):
+        return Expression(ExprType.FIELD, arg)
+    return parse_expression(arg)
 
 
 def contains_aggregate(expr: Expression) -> bool:

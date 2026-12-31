@@ -32,7 +32,26 @@ Thanks for your interest in helping with jonq! Here's how you can contribute:
 - Include docstrings for functions and classes
 
 ## Testing
-Run `pytest` before submitting your changes.
+Install jq and the development dependencies. Run these checks from the repository root.
+
+```bash
+jq --version
+python -m pytest -q tests/test_query_reference.py
+python -m pytest -q tests
+ruff check jonq tests
+```
+
+The reference tests calculate expected results in Python and run jonq with real
+jq. They check grouped totals, missing values and nested arrays. One file test
+uses 1,260 rows to cross a chunk boundary. It checks both batch and streaming
+output against Python, including row order, duplicates and JSON types.
+Other cases check child calculations on 0, 1, 999, 1,000, 1,001 and 2,001 parents.
+
+For a query fix, add a small example with an exact expected result. Include a
+case that should match and one that should be excluded. Run the same tests
+against the base revision and the change with the same Python and jq versions.
+For invalid input, check the error and confirm that the CLI prints no partial
+results to stdout.
 
 ## Documentation
 Keep `README.md`, `USAGE.md`, `SYNTAX.md`, and the Sphinx docs in `docs/source/`

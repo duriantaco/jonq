@@ -9,9 +9,10 @@ import os
 import re
 
 from jonq.csv_utils import json_to_csv
-from jonq.ast import Predicate
+from jonq.ast import PathType, Predicate
 from jonq.error_handler import (
-    ErrorAnalyzer, QuerySyntaxError, validate_query_against_batches, validate_query_against_schema,
+    ErrorAnalyzer, QuerySyntaxError, own_check_message, validate_query_against_batches,
+    validate_query_against_schema,
 )
 from jonq.executor import (
     iter_jq_streaming_async,
@@ -29,7 +30,9 @@ from jonq.generator import (
     generate_jq_path,
 )
 from jonq.json_utils import dumps, loads
-from jonq.parser import contains_aggregate, parse_condition_tokens, parse_expression, parse_path
+from jonq.parser import (
+    contains_aggregate, parse_condition_tokens, parse_expression, parse_path, resolve_from_path,
+)
 from jonq.query_parser import parse_query_structure, tokenize_query
 from jonq.jq_filter import generate_jq_filter
 from jonq.stream_utils import iter_json_array_chunks
@@ -274,11 +277,10 @@ def _validate_execution_args(
     if streaming and source_info["path"] is None:
         raise ValueError("Streaming mode requires a filesystem path.")
 
-    if streaming and not _supports_chunk_streaming(compiled):
-        raise ValueError(
-            "Streaming mode does not support aggregations, group by, sort, "
-            "distinct, or limit because those require global query state."
-        )
+    if streaming:
+        reason = _streaming_restriction(compiled)
+        if reason:
+            raise ValueError(reason)
 
     if source_info["path"] is not None:
         if not os.path.exists(source_info["path"]):
@@ -328,7 +330,7 @@ def _build_result(
         if source_path is not None and not stderr.startswith("Invalid JSON:"):
             analyzer = ErrorAnalyzer(source_path, compiled.query, compiled.jq_filter)
             raise analyzer.analyze_jq_error(stderr.removeprefix("Error in jq filter: "))
-        raise ValueError(stderr.strip())
+        raise ValueError(own_check_message(stderr) or stderr.strip())
 
     text = stdout or ""
 
@@ -418,15 +420,32 @@ def _looks_like_json_text(source: str) -> bool:
     )
 
 
+def _streaming_restriction(compiled: CompiledQuery) -> str | None:
+    if compiled.from_path:
+        # Each chunk starts at index zero, and an empty array produces no chunks.
+        first = resolve_from_path(compiled.from_path).elements[0]
+        if first.type == PathType.ARRAY_INDEX:
+            return "Streaming mode cannot select a root array index. Use a batch query instead."
+        if first.type != PathType.ARRAY or first.value:
+            return (
+                f"Streaming mode reads a root array. Use from [].{compiled.from_path.lstrip('.')} "
+                "to read it from each element."
+            )
+
+    if compiled.group_by or compiled.order_by or compiled.limit or compiled.distinct or any(
+        field[0] in {"aggregation", "count_distinct"}
+        or (field[0] == "expression" and contains_aggregate(parse_expression(field[1])))
+        for field in compiled.fields
+    ):
+        return (
+            "Streaming mode does not support aggregations, group by, sort, "
+            "distinct, or limit because those require global query state."
+        )
+    return None
+
+
 def _supports_chunk_streaming(compiled: CompiledQuery) -> bool:
-    if compiled.group_by or compiled.order_by or compiled.limit or compiled.distinct:
-        return False
-    for field in compiled.fields:
-        if field[0] in {"aggregation", "count_distinct"}:
-            return False
-        if field[0] == "expression" and contains_aggregate(parse_expression(field[1])):
-            return False
-    return True
+    return _streaming_restriction(compiled) is None
 
 
 def _validate_result_format(format: str, *, allowed: set[str]) -> None:

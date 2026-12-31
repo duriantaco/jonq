@@ -42,7 +42,7 @@ Key Features
 - **Follow mode**: ``--follow`` to stream NDJSON line-by-line
 - **Streaming mode**: ``--stream`` for row-wise root-array queries
 - **Watch mode**: ``--watch`` to re-run on file change
-- **Multiple inputs**: local files, URLs, globs, stdin (auto-detected), NDJSON
+- **Multiple inputs**: local JSON and NDJSON files, globs and stdin (auto-detected)
 - **Shell completions**: ``--completions bash|zsh|fish``
 - **Explain mode**: ``--explain`` to see query breakdown and jq filter
 - **Fuzzy suggestions**: typo correction for field names

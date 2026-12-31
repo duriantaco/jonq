@@ -47,22 +47,21 @@ files can be inspected the same way as ordinary JSON files.
    jonq users.ndjson
    cat users.ndjson | jonq --ndjson "select name"
 
-Turn API JSON Into a Table
+Turn NDJSON Into a Table
 --------------------------
 
-Many APIs return arrays of objects. jonq is useful when you want a few readable columns instead of a large JSON blob.
+Use the ``users.ndjson`` file from the previous example to display the
+two oldest users in descending order by age.
 
 .. code-block:: bash
 
-   curl -s https://api.github.com/users/octocat/repos \
-     | jonq "select name, stargazers_count as stars, pushed_at sort stargazers_count desc limit 10" -t
+   jonq users.ndjson "select name, age sort age desc limit 2" -t
 
 When you need the generated jq filter, add ``--explain``:
 
 .. code-block:: bash
 
-   curl -s https://api.github.com/users/octocat/repos \
-     | jonq "select name, stargazers_count as stars limit 5" --explain
+   jonq users.ndjson "select name, age sort age desc limit 2" --explain
 
 Flatten Nested Arrays
 ---------------------

@@ -33,8 +33,6 @@ from jonq.workbench import (
 from jonq.constants import (
     _Colors,
     VERSION,
-    USER_AGENT,
-    URL_FETCH_TIMEOUT,
     WATCH_POLL_INTERVAL,
     WATCH_RETRY_INTERVAL,
     NDJSON_SNIFF_LINES,
@@ -110,9 +108,6 @@ def _prepare_query_input(
                 if not data.strip():
                     raise ValueError("No JSON data on stdin.")
                 json_file = _write_temporary_input(data, cleanup)
-        elif source.startswith(("http://", "https://")):
-            json_file = _fetch_url(source)
-            cleanup.callback(os.unlink, json_file)
         elif not os.path.exists(source) and any(char in source for char in "*?"):
             json_file = _concat_glob(source)
             cleanup.callback(os.unlink, json_file)
@@ -159,23 +154,6 @@ def _concat_glob(pattern: str) -> str:
     fd, tmp_path = tempfile.mkstemp(prefix="jonq_glob_", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(all_items, f, separators=(",", ":"))
-    return tmp_path
-
-
-def _fetch_url(url: str) -> str:
-    import tempfile
-    import urllib.request
-    import urllib.error
-
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=URL_FETCH_TIMEOUT) as resp:
-            body = resp.read()
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Failed to fetch URL: {exc}") from exc
-    fd, tmp_path = tempfile.mkstemp(prefix="jonq_url_", suffix=".json")
-    with os.fdopen(fd, "wb") as f:
-        f.write(body)
     return tmp_path
 
 
@@ -1253,7 +1231,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  jonq check user_contract\n"
             "  jonq run active_users\n"
             "  jonq -i data.json\n"
-            '  curl api.example.com/data | jonq "select id, name"\n'
+            '  cat users.json | jonq "select id, name"\n'
             "  tail -f app.log | jonq --follow \"select level, msg if level = 'error'\"\n"
             '  jonq data.json "select *" --watch\n'
             "  jonq 'logs/*.json' \"select * if level = 'error'\""
@@ -1263,7 +1241,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "source",
         nargs="?",
-        help="Local JSON file, URL, glob, or '-' for stdin",
+        help="Local JSON or NDJSON file, glob, or '-' for stdin",
     )
     parser.add_argument("query", nargs="?", help="jonq query string")
     parser.add_argument(

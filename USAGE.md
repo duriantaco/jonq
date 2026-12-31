@@ -153,7 +153,6 @@ jonq users.json "select name" -r                   # raw values
 jonq users.json "select id, name"
 cat users.json | jonq - "select id, name"
 cat users.json | jonq "select id, name where age > 30"
-curl -s https://api.example.com/users | jonq "select id, name"
 jonq 'logs/*.json' "select * if level = 'error'"
 ```
 

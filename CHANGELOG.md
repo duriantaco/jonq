@@ -10,6 +10,7 @@
 - **Inspect suggestions** find nested row arrays and show runnable `from` queries. Inspect accepts piped JSON and NDJSON files.
 
 ### Changed
+- The CLI no longer fetches URLs. Save the JSON locally or pipe it into jonq.
 - `like 'Al'` now matches only `Al`. Use `like '%Al%'` for a substring. Only strings and numbers can match.
 - Selecting parent fields alongside unaggregated child values requires an explicit row source. Query independent child arrays separately.
 - Streaming reads local root-array JSON incrementally and still checks referenced fields. The CLI stages JSON, JSONL, and raw results on disk until processing succeeds.

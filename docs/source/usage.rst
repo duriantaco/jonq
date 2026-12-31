@@ -674,12 +674,6 @@ Re-run a query automatically whenever the file changes:
 Multiple Input Sources
 -----------------------
 
-**URL Fetch:**
-
-.. code-block:: bash
-
-   jonq https://api.example.com/users.json "select name, email"
-
 **Multi-File Glob:**
 
 .. code-block:: bash
@@ -693,7 +687,6 @@ Omit the query to inspect piped JSON. Supply a query to filter or reshape the da
 .. code-block:: bash
 
    cat data.json | jonq
-   curl -s https://api.example.com/data | jonq "select id, name"
    cat data.json | jonq "select name, age where age > 25"
    cat data.json | jonq - "select name, age"
 

@@ -11,7 +11,7 @@ body:
     attributes:
       label: Workflow
       description: What are you doing from start to finish?
-      placeholder: "Example: curl an API, inspect unknown fields, extract a few nested values, and save CSV for a spreadsheet."
+      placeholder: "Example: inspect a JSON file, extract a few nested values, and save CSV for a spreadsheet."
     validations:
       required: true
   - type: textarea

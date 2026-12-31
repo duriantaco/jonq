@@ -258,15 +258,8 @@ jonq data.json "select id, name"
 Piped stdin:
 
 ```bash
-curl -s https://api.example.com/users | jonq "select id, name" -t
 cat data.json | jonq "select id, name where active = true"
 cat data.json | jonq - "select id, name"
-```
-
-URL:
-
-```bash
-jonq https://api.example.com/users.json "select id, email"
 ```
 
 Glob:
@@ -518,7 +511,6 @@ jonq --completions fish > ~/.config/fish/completions/jonq.fish
 - jonq exposes a practical subset of jq, not the full jq language.
 - Streaming mode supports row-wise queries only.
 - Joins, SQL window functions, and relational analytics are outside the query language.
-- URL fetch is a convenience feature, not a full HTTP client.
 - Very large files can still be slow if the query requires full-input state.
 
 ## Documentation

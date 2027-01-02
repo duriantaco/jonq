@@ -9,23 +9,21 @@ Welcome to jonq's documentation!
    :target: https://github.com/duriantaco/skylos
    :alt: Skylos Grade
 
-jonq is a command-line JSON tool for exploring, extracting, and reshaping payloads with readable jq-powered queries. It keeps familiar ``select`` / ``if`` syntax for common cases, accepts ``where`` as a filter alias, and stays focused on JSON-native terminal workflows.
+jonq is a **local JSON & CI workbench powered by readable jq**. It connects five everyday terminal workflows in one small CLI: inspect unfamiliar payloads, query and reshape nested JSON or NDJSON, profile field coverage, diff breaking shape drift, and enforce payload contracts in CI.
 
 .. important::
 
-   jonq is not a database, ETL system, or full jq replacement.
-   Use it to understand and shape JSON quickly from the shell.
+   **Where jonq stands:** ``jonq`` sits between raw ``jq`` and heavyweight SQL or formal schema-validation stacks. It is not a database, ETL system, network client, or full ``jq`` replacement — ``--jq`` and ``--explain`` always let you drop straight into raw ``jq``. See :doc:`comparison` for the full positioning guide.
 
 Key Features
 -------------
 
-- **Readable jq syntax**: ``select name, age if age > 30``
-- **DISTINCT, LIMIT, IN, NOT, LIKE, IS NULL** operators
+- **Readable jq syntax**: ``select name, age if age > 30`` (accepts ``where`` and ``order by`` aliases, multi-column sorting, ``offset``, and ``select * except (...)``)
+- **DISTINCT, LIMIT, OFFSET, IN/NOT IN, NOT, LIKE/ILIKE, MATCHES (~), IS NULL** operators
 - **CASE/WHEN**: conditional expressions inline
-- **COALESCE**: null fallback with nested function support
+- **COALESCE / DEFAULT**: null fallback with nested function support
 - **String concat**: ``||`` or ``+`` for concatenation
-- **String functions**: ``upper``, ``lower``, ``length``, ``trim``
-- **Math functions**: ``round``, ``abs``, ``ceil``, ``floor``
+- **Composable shaping functions**: ``upper``, ``lower``, ``length``, ``trim``, ``split``, ``join``, ``replace``, ``substr``, ``round``, ``abs``, ``ceil``, ``floor`` (nestable and combinable with arithmetic or aggregates like ``round(avg(age))``)
 - **Type casting**: ``int``, ``float``, ``str``, ``type``
 - **Date/time**: ``todate``, ``fromdate``, ``date``
 - **Aggregations**: ``sum``, ``avg``, ``min``, ``max``, ``count``, ``count(distinct ...)``
@@ -33,19 +31,20 @@ Key Features
 - **Table output**: ``-t`` for aligned terminal tables
 - **JSONL / YAML output**: ``--format jsonl`` and ``--format yaml``
 - **Raw scalar output**: ``-r`` for unquoted values in shell pipelines
+- **Deep JSON search**: ``jonq find data.json "timeout"`` to locate keys or values at any depth and suggest runnable queries
 - **Smart Inspect**: run ``jonq data.json`` to see fields, samples, and suggested queries
-- **Profile**: ``jonq profile data.json`` for field presence, nulls, missing counts, and type conflicts
-- **Diff**: ``jonq diff old.json new.json`` to catch shape drift
-- **Checks**: ``jonq check`` with inline assertions or named checks from ``jonq.yaml``
-- **Named queries**: ``jonq run NAME`` from ``jonq.yaml``
-- **Interactive REPL**: ``jonq -i data.json`` with tab completion and history
-- **Follow mode**: ``--follow`` to stream NDJSON line-by-line
+- **Profile & JSON Schema export**: ``jonq profile data.json [--from PATH] [-f text|json|json-schema]`` for presence, nulls, missing counts, and type conflicts
+- **Drift & breaking-change diff**: ``jonq diff old.json new.json [--from PATH] [--ignore FIELDS] [--fail-on breaking|change]``
+- **Contract checks & bootstrapping**: ``jonq check`` with ``--init``, inline flags, or ``jonq.yaml`` rules (``require``, ``forbid``, ``no_null``, ``types``, ``enum``, ``pattern``, ``ranges``, ``unique``, ``min_count``, ``max_count``)
+- **Reusable named queries**: ``jonq run NAME [SOURCE] [--var KEY=VAL]`` from ``jonq.yaml``
+- **Interactive REPL**: ``jonq -i data.json`` with tab completion, history, and dot-commands (``.schema``, ``.profile``, ``.find``, ``.format``, ``.limit``, ``.jq``, ``.explain``, ``.save``)
+- **Follow mode**: ``--follow`` streams NDJSON through a persistent ``jq --unbuffered`` process
 - **Streaming mode**: ``--stream`` for row-wise root-array queries
 - **Watch mode**: ``--watch`` to re-run on file change
-- **Multiple inputs**: local JSON and NDJSON files, globs and stdin (auto-detected)
+- **Multiple inputs**: local JSON, NDJSON, transparent ``.gz`` files, globs, and stdin (auto-detected)
 - **Shell completions**: ``--completions bash|zsh|fish``
-- **Explain mode**: ``--explain`` to see query breakdown and jq filter
-- **Fuzzy suggestions**: typo correction for field names
+- **Explain mode**: ``--explain`` and ``--jq`` to see query breakdown and exact jq filter
+- **Fuzzy suggestions**: typo correction for field names with runnable ``Try:`` commands
 - **Colorized output**: syntax-highlighted JSON in terminal
 
 .. toctree::

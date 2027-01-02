@@ -205,10 +205,19 @@ def test_adjacent_field_paths_require_a_comma():
         compile_query("select name profile.age")
 
 
-@pytest.mark.parametrize("condition", ["profile.age * 2 > 50", "count(orders) > 1"])
-def test_where_rejects_unsupported_unquoted_calculations(condition):
-    with pytest.raises(ValueError, match="field path or literal"):
-        compile_query(f"select name where {condition}")
+def test_where_supports_scalar_calculations_and_rejects_aggregates():
+    rows = [
+        {"name": "Alice", "profile": {"age": 30}, "orders": [1, 2]},
+        {"name": "Bob", "profile": {"age": 20}, "orders": [1]},
+        {"name": "Cara", "profile": {"age": None}, "orders": []},
+        {"name": "Dan", "profile": {"age": "30"}},
+    ]
+    assert query(rows, "select name where profile.age * 2 > 50") == [{"name": "Alice"}]
+    assert query(rows, "select name where length(orders) > 1") == [{"name": "Alice"}]
+
+    for agg_condition in ("count(orders) > 1", "sum(profile.age) > 10"):
+        with pytest.raises(ValueError, match="not allowed in WHERE"):
+            compile_query(f"select name where {agg_condition}")
 
 
 @pytest.mark.parametrize("projection", ["v / sum(v) as share", "sum(v) as total", "max(v) as high", "avg(v) as mean"])
@@ -427,3 +436,76 @@ def test_from_paths_skip_rows_without_the_child_array():
     rows = [{"items": [{"p": 1}]}, {"other": True}, {"items": None}, {"items": [{"p": 2}]}]
     assert query(rows, "select p from [].items") == [{"p": 1}, {"p": 2}]
     assert query({"data": {"rows": [{"p": 1}]}}, "select p from data.rows") == [{"p": 1}]
+
+
+def test_top_level_scalar_functions_support_nested_calls_arithmetic_and_aggregates(tmp_path):
+    rows = [
+        {"city": " ny ", "price": 10.0, "age": 31},
+        {"city": " ny ", "price": 20.0, "age": 32},
+        {"city": " la ", "price": 5.0, "age": 20},
+    ]
+    source = tmp_path / "rows.json"
+    source.write_text(json.dumps(rows))
+
+    assert query(source, "select upper(trim(city)) as city, round(price * 1.1) as taxed") == [
+        {"city": "NY", "taxed": 11},
+        {"city": "NY", "taxed": 22},
+        {"city": "LA", "taxed": 6},
+    ]
+    assert query(source, "select round(avg(age)) as mean_age") == {"mean_age": 28}
+    assert query(source, "select round(avg(age)) as mean_age where age > 999") == {"mean_age": None}
+    assert query(source, "select city, round(avg(age)) as mean_age group by city") == [
+        {"city": " la ", "mean_age": 20},
+        {"city": " ny ", "mean_age": 32},
+    ]
+    with pytest.raises(ValueError, match="Streaming mode does not support"):
+        query(source, "select round(avg(age)) as mean_age", streaming=True)
+
+
+def test_in_operator_preserves_commas_inside_quoted_strings():
+    rows = [
+        {"id": 1, "city": "New, York"},
+        {"id": 2, "city": "New"},
+        {"id": 3, "city": "York"},
+        {"id": 4, "city": "LA"},
+    ]
+
+    assert query(rows, "select id where city in ('New, York', 'LA')") == [{"id": 1}, {"id": 4}]
+
+
+def test_count_distinct_skips_missing_and_null_values():
+    rows = [
+        {"team": "a", "city": "NY"},
+        {"team": "a", "city": "NY"},
+        {"team": "a", "city": None},
+        {"team": "a"},
+        {"team": "b", "city": None},
+    ]
+
+    assert query(rows, "select count(distinct city) as cities") == {"cities": 1}
+    assert query(rows, "select team, count(distinct city) as cities group by team") == [
+        {"team": "a", "cities": 1},
+        {"team": "b", "cities": 0},
+    ]
+
+
+def test_order_by_alias_matches_sort_without_breaking_order_field_names(tmp_path):
+    rows = [{"name": "Alice", "age": 30}, {"name": "Bob", "age": 25}, {"name": "Cara", "age": 35}]
+    assert query(rows, "select name, age order by age desc limit 2") == [
+        {"name": "Cara", "age": 35},
+        {"name": "Alice", "age": 30},
+    ]
+    assert query({"order": [{"order": 2}, {"order": 1}]}, "select order from order order by order asc") == [
+        {"order": 1},
+        {"order": 2},
+    ]
+
+    source = tmp_path / "people.json"
+    source.write_text(json.dumps(rows))
+    from jonq.error_handler import validate_query_against_schema
+
+    err = validate_query_against_schema(source, compile_query("select upper(trim(nme)) as n order by ag desc"))
+    assert err is not None
+    assert "nme -> name" in err
+    assert "ag -> age" in err
+    assert '"select upper(trim(name)) as n order by age desc"' in err

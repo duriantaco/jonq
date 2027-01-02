@@ -4,13 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "jonq"
-version = "0.3.4"
-description = "Readable jq for JSON extraction and exploration"
+version = "0.4.0"
+description = "Terminal & CI JSON workbench powered by readable jq — inspect, find, query, reshape, profile, diff, and validate JSON/NDJSON"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
     "orjson>=3.8.0",
-    "aiofiles"
 ]
 license = {text = "MIT"}
 authors = [
@@ -18,10 +17,13 @@ authors = [
 ]
 keywords = [
     "json", "jq", "cli", "query", "sql",
-    "json-query", "json-cli", "json-tool", "json-parser",
+    "json-workbench", "json-query", "json-cli", "json-tool", "json-parser",
+    "json-explorer", "json-search", "json-inspector", "json-profiler",
+    "json-diff", "schema-diff", "schema-drift", "json-schema", "json-validator",
+    "contract-testing", "data-validation", "ci",
     "jq-alternative", "jq-wrapper", "jq-frontend",
     "command-line", "terminal", "data-extraction",
-    "ndjson", "jsonl", "csv", "yaml",
+    "ndjson", "jsonl", "gzip", "csv", "yaml", "table",
     "api", "log-analysis", "devtools",
 ]
 classifiers = [
@@ -31,6 +33,7 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Topic :: Utilities",
     "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Software Development :: Testing",
     "Topic :: Text Processing :: Filters",
     "Environment :: Console",
     "Programming Language :: Python :: 3",
@@ -39,6 +42,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 
 [project.scripts]
@@ -80,4 +84,5 @@ extend-exclude = [
 select = ["E9", "F"]
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 python_files = ["test_*.py", "*_test.py", "jq_*.py"]

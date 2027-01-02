@@ -15,9 +15,9 @@ from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from typing import TextIO
 
-from jonq.api import _iter_stream_results, compile_query, execute_async
+from jonq.api import _build_result, _iter_stream_results, compile_query, execute_async
 from jonq.ast import PathType
-from jonq.error_handler import _shell_query_argument, handle_error_with_context
+from jonq.error_handler import _shell_query_argument, handle_error_with_context, own_check_message
 from jonq.parser import parse_path
 from jonq.workbench import (
     build_profile,
@@ -25,10 +25,18 @@ from jonq.workbench import (
     compare_profiles,
     format_check_result,
     format_diff,
+    format_find_results,
     format_profile,
+    generate_check_yaml,
+    is_gzip_file,
     load_config,
+    load_json_source,
     normalize_list,
+    open_text_source,
+    profile_to_json_schema,
     run_profile_check,
+    search_json_data,
+    suggest_queries_for_matches,
 )
 from jonq.constants import (
     _Colors,
@@ -43,7 +51,7 @@ from jonq.constants import (
     SCHEMA_PATH_PREVIEW_ITEMS,
 )
 
-_WORKBENCH_COMMANDS = {"profile", "diff", "check", "run"}
+_WORKBENCH_COMMANDS = {"profile", "diff", "check", "run", "find"}
 _QUERY_STRUCTURAL_WORDS = {
     "as", "distinct", "from", "group", "having", "if", "limit", "order", "select",
     "sort", "where", "case", "true", "false", "null",
@@ -52,14 +60,14 @@ _QUERY_STRUCTURAL_WORDS = {
 
 def _looks_like_ndjson(path: str) -> bool:
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open_text_source(path) as f:
             first = f.read(1).lstrip()
             if first in ("[", "{", ""):
                 if first == "[":
                     return False
                 if first == "":
                     return False
-            f.seek(0)
+        with open_text_source(path) as f:
             valid = 0
             for i, raw in enumerate(f):
                 line = raw.strip()
@@ -78,7 +86,7 @@ def _looks_like_ndjson(path: str) -> bool:
 
 
 def _slurp_ndjson(json_file, *, limit: int | None = None):
-    stream = nullcontext(sys.stdin) if json_file == "-" else open(json_file, encoding="utf-8")
+    stream = nullcontext(sys.stdin) if json_file == "-" else open_text_source(json_file)
     with stream as src:
         parts = []
         for line_no, raw in enumerate(src, 1):
@@ -112,9 +120,21 @@ def _prepare_query_input(
             json_file = _concat_glob(source)
             cleanup.callback(os.unlink, json_file)
 
-        if os.path.isfile(json_file) and (
-            ndjson or source.lower().endswith((".ndjson", ".jsonl"))
-            or _looks_like_ndjson(json_file)
+        lower_source = source.lower()
+        is_named_ndjson = lower_source.endswith(
+            (".ndjson", ".jsonl", ".ndjson.gz", ".jsonl.gz")
+        )
+        if os.path.isfile(json_file) and is_gzip_file(json_file):
+            if ndjson or is_named_ndjson or _looks_like_ndjson(json_file):
+                if streaming:
+                    raise ValueError("NDJSON with --stream is not supported. Use --follow for row-wise pipes.")
+                sample_limit = SCHEMA_PATH_SAMPLE_ROWS if inspect_only else None
+                json_file = _write_temporary_input(_slurp_ndjson(json_file, limit=sample_limit), cleanup)
+            else:
+                with open_text_source(json_file) as gz_fp:
+                    json_file = _write_temporary_input(gz_fp, cleanup)
+        elif os.path.isfile(json_file) and (
+            ndjson or is_named_ndjson or _looks_like_ndjson(json_file)
         ):
             if streaming:
                 raise ValueError("NDJSON with --stream is not supported. Use --follow for row-wise pipes.")
@@ -145,8 +165,7 @@ def _concat_glob(pattern: str) -> str:
         raise FileNotFoundError(f"No files matched pattern: {pattern}")
     all_items = []
     for p in paths:
-        with open(p, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data, _ = load_json_source(p)
         if isinstance(data, list):
             all_items.extend(data)
         else:
@@ -622,14 +641,15 @@ def _setup_repl_readline(json_file: str) -> None:
 def _build_repl_completions(json_file: str) -> list[str]:
     """Build completion list from JSON schema + keywords."""
     keywords = [
-        "select", "if", "where", "from", "group", "by", "having", "sort", "asc", "desc",
-        "limit", "distinct", "and", "or", "not", "in", "like", "between",
-        "contains", "as", "case", "when", "then", "else", "end", "is", "null",
-        "coalesce",
+        "select", "if", "where", "from", "group", "by", "having", "sort", "order", "asc", "desc",
+        "limit", "offset", "distinct", "except", "and", "or", "not", "in", "like", "ilike",
+        "matches", "between", "contains", "as", "case", "when", "then", "else", "end", "is",
+        "null", "coalesce", "default", "join", "split", "replace", "substr",
         "count", "sum", "avg", "min", "max",
         "upper", "lower", "length", "round", "abs", "ceil", "floor",
         "int", "float", "str", "type", "keys", "values", "trim",
         "todate", "fromdate", "date", "tojson", "fromjson",
+        ".help", ".schema", ".profile", ".find", ".format", ".limit", ".jq", ".explain", ".save",
     ]
 
     field_names = []
@@ -651,13 +671,125 @@ def _build_repl_completions(json_file: str) -> list[str]:
     return keywords + field_names
 
 
+def _print_repl_help(c: _Colors) -> None:
+    print(
+        f"{c.BOLD}Commands:{c.NC}\n"
+        "  .schema               Inspect root shape, fields, samples, and suggestions\n"
+        "  .profile [FROM]       Profile field coverage, nulls, and types\n"
+        "  .find <pattern>       Search keys and values across the loaded JSON\n"
+        "  .format <fmt>         Switch output format (json, table, csv, jsonl, yaml, raw)\n"
+        "  .limit <N|off>        Set or clear row limit\n"
+        "  .jq [query]           Show generated jq filter for last or given query\n"
+        "  .explain [query]      Show parsed breakdown and jq filter\n"
+        "  .save <path>          Write last query result to file (infers csv/jsonl/yaml by ext)\n"
+        "  quit / exit           Leave interactive mode"
+    )
+
+
+async def _handle_repl_command(
+    command_line: str,
+    json_file: str,
+    session_options: dict,
+    source_label: str,
+    state: dict,
+    c: _Colors,
+) -> None:
+    parts = shlex.split(command_line)
+    cmd = parts[0].lower()
+    args = parts[1:]
+
+    if cmd in {".help", ".h"}:
+        _print_repl_help(c)
+        return
+    if cmd in {".schema", ".inspect"}:
+        _print_schema(json_file, display_name=source_label, no_color=session_options["no_color"])
+        return
+    if cmd == ".profile":
+        from_path = args[0] if args else None
+        profile = build_profile(json_file, from_path=from_path)
+        profile.source = source_label
+        print(format_profile(profile))
+        return
+    if cmd == ".find":
+        if not args:
+            print("Usage: .find <pattern> [--key|--value] [--regex] [-i]", file=sys.stderr)
+            return
+        _run_find_command([json_file, *args], display_source=source_label)
+        return
+    if cmd == ".format":
+        if not args:
+            active = "raw" if session_options.get("raw_output") else session_options["format"]
+            print(f"Current format: {active}")
+            return
+        fmt = args[0].lower()
+        if fmt == "raw":
+            session_options["format"] = "json"
+            session_options["raw_output"] = True
+        elif fmt in {"json", "jsonl", "csv", "table", "yaml"}:
+            session_options["format"] = fmt
+            session_options["raw_output"] = False
+        else:
+            print("Supported formats: json, table, csv, jsonl, yaml, raw", file=sys.stderr)
+            return
+        print(f"Format set to {fmt}")
+        return
+    if cmd == ".limit":
+        if not args:
+            print(f"Current limit: {session_options['limit'] or 'off'}")
+            return
+        if args[0].lower() in {"off", "none", "0"}:
+            session_options["limit"] = None
+            print("Limit cleared")
+        elif args[0].isdigit():
+            session_options["limit"] = int(args[0])
+            print(f"Limit set to {session_options['limit']}")
+        else:
+            print("Usage: .limit <N|off>", file=sys.stderr)
+        return
+    if cmd in {".jq", ".explain"}:
+        target_query = " ".join(args) if args else state.get("last_query")
+        if not target_query:
+            print(f"No previous query. Usage: {cmd} <query>", file=sys.stderr)
+            return
+        compiled = compile_query(target_query)
+        if cmd == ".jq":
+            print(compiled.jq_filter)
+        else:
+            print(_explain_query(compiled, color=_terminal_color_enabled(session_options["no_color"])))
+        return
+    if cmd == ".save":
+        if not args:
+            print("Usage: .save <path>", file=sys.stderr)
+            return
+        last_query = state.get("last_query")
+        if not last_query:
+            print("Run a query first before saving.", file=sys.stderr)
+            return
+        out_path = args[0]
+        save_opts = dict(session_options)
+        save_opts["out"] = out_path
+        save_opts["no_color"] = True
+        ext = os.path.splitext(out_path)[1].lower()
+        ext_map = {".csv": "csv", ".jsonl": "jsonl", ".ndjson": "jsonl", ".yaml": "yaml", ".yml": "yaml"}
+        if ext in ext_map:
+            save_opts["format"] = ext_map[ext]
+            save_opts["raw_output"] = False
+        rendered = await _run_query(json_file, last_query, save_opts, source_label=source_label)
+        _write_query_output(rendered, save_opts)
+        print(f"Saved output to {out_path}")
+        return
+    print(f"Unknown command '{cmd}'. Type .help for commands.", file=sys.stderr)
+
+
 async def _run_repl(json_file: str, options: dict, source_label: str) -> None:
-    c = _Colors(_terminal_color_enabled(options["no_color"]))
+    session_options = dict(options)
+    c = _Colors(_terminal_color_enabled(session_options["no_color"]))
+    state: dict[str, str | None] = {"last_query": None}
 
     _setup_repl_readline(json_file)
 
     print(f"{c.BOLD}jonq interactive mode{c.NC} — querying {c.BOLD}{source_label}{c.NC}")
-    print(f"{c.DIM}Type a query, or 'quit' to exit. Tab completes field names.{c.NC}")
+    print(f"{c.DIM}Type a query, '.help' for commands, or 'quit' to exit. Tab completes fields.{c.NC}")
     print(f"{c.DIM}Example: select name, age if age > 30{c.NC}\n")
 
     while True:
@@ -669,8 +801,12 @@ async def _run_repl(json_file: str, options: dict, source_label: str) -> None:
         if not query or query.lower() in ("quit", "exit", "q"):
             break
         try:
-            result = await _run_query(json_file, query, options, source_label=source_label)
-            _write_query_output(result, options)
+            if query.startswith("."):
+                await _handle_repl_command(query, json_file, session_options, source_label, state, c)
+                continue
+            result = await _run_query(json_file, query, session_options, source_label=source_label)
+            state["last_query"] = query
+            _write_query_output(result, session_options)
         except SystemExit:
             pass
         except Exception as exc:
@@ -690,6 +826,9 @@ def _explain_query(compiled, *, color: bool = False) -> str:
         if ftype == "field":
             _, field, alias = tup
             field_strs.append(f"  {field}" + (f" as {alias}" if alias != field.split('.')[-1] else ""))
+        elif ftype == "except":
+            _, excluded, _ = tup
+            field_strs.append(f"  * except ({', '.join(excluded)})")
         elif ftype == "aggregation":
             _, func, param, alias = tup
             field_strs.append(f"  {func}({param}) as {alias}")
@@ -715,7 +854,11 @@ def _explain_query(compiled, *, color: bool = False) -> str:
     if compiled.having:
         parts.append(f"  {c.CYAN}Having:{c.NC} {compiled.having}")
     if compiled.order_by:
-        parts.append(f"  {c.CYAN}Sort:{c.NC} {compiled.order_by} {compiled.sort_direction}")
+        if isinstance(compiled.order_by, (list, tuple)):
+            sort_text = ", ".join(f"{f} {d}" for f, d in compiled.order_by)
+        else:
+            sort_text = f"{compiled.order_by} {compiled.sort_direction}"
+        parts.append(f"  {c.CYAN}Sort:{c.NC} {sort_text}")
     if compiled.limit:
         parts.append(f"  {c.CYAN}Limit:{c.NC} {compiled.limit}")
     if compiled.distinct:
@@ -833,13 +976,13 @@ def _generate_completions(shell: str) -> str:
 _jonq_completions() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     local opts="-i -f -t -r -s -n -o -p -w --format --table --raw --raw-output --stream --ndjson --limit --out --jq --explain --time --pretty --watch --follow --no-color --version --help --completions"
-    local commands="profile diff check run"
-    local keywords="select if where from group by having sort asc desc limit distinct and or not in like between contains as case when then else end is null coalesce count sum avg min max upper lower length round abs ceil floor int float str type keys values trim todate fromdate date tojson fromjson"
+    local commands="find profile diff check run"
+    local keywords="select if where from group by having sort order asc desc limit offset distinct except and or not in like ilike matches between contains as case when then else end is null coalesce default join split replace substr count sum avg min max upper lower length round abs ceil floor int float str type keys values trim todate fromdate date tojson fromjson"
 
     if [[ "${cur}" == -* ]]; then
         COMPREPLY=($(compgen -W "${opts}" -- "${cur}"))
     elif [[ "${COMP_CWORD}" == 1 ]]; then
-        COMPREPLY=($(compgen -W "${commands}" -- "${cur}") $(compgen -f -X '!*.json' -- "${cur}") $(compgen -f -X '!*.jsonl' -- "${cur}"))
+        COMPREPLY=($(compgen -W "${commands}" -- "${cur}") $(compgen -f -X '!*.json*' -- "${cur}") $(compgen -f -X '!*.ndjson*' -- "${cur}"))
     else
         COMPREPLY=($(compgen -W "${keywords}" -- "${cur}"))
     fi
@@ -869,14 +1012,14 @@ _jonq() {
         '--no-color:No color'
         '--completions:Shell completions'
     )
-    commands=(profile diff check run)
-    keywords=(select if where from group by having sort asc desc limit distinct and or not in like between contains as case when then else end is null coalesce count sum avg min max upper lower length round abs ceil floor int float str type keys values trim todate fromdate)
+    commands=(find profile diff check run)
+    keywords=(select if where from group by having sort order asc desc limit offset distinct except and or not in like ilike matches between contains as case when then else end is null coalesce default join split replace substr count sum avg min max upper lower length round abs ceil floor int float str type keys values trim todate fromdate)
 
     if [[ "${words[2]}" == -* ]]; then
         _describe 'options' opts
     elif [[ ${CURRENT} -eq 2 ]]; then
         compadd "${commands[@]}"
-        _files -g '*.json(|l)'
+        _files -g '*.(json|jsonl|ndjson)(|.gz)'
     else
         compadd "${keywords[@]}"
     fi
@@ -901,6 +1044,7 @@ complete -c jonq -l explain -d 'Explain query'
 complete -c jonq -l time -d 'Show timing'
 complete -c jonq -l no-color -d 'No color'
 complete -c jonq -l completions -d 'Shell completions' -x -a 'bash zsh fish'
+complete -c jonq -n '__fish_use_subcommand' -a 'find' -d 'Search keys and values in JSON'
 complete -c jonq -n '__fish_use_subcommand' -a 'profile' -d 'Profile JSON fields'
 complete -c jonq -n '__fish_use_subcommand' -a 'diff' -d 'Diff JSON profiles'
 complete -c jonq -n '__fish_use_subcommand' -a 'check' -d 'Run JSON checks'
@@ -909,8 +1053,32 @@ complete -c jonq -l version -d 'Show version\''''
     return ""
 
 
+def _spawn_follow_jq(jq_filter: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        ["jq", "--unbuffered", "-c", f" {jq_filter}"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def _close_follow_jq(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 async def _follow_stdin(query: str, options: dict) -> None:
-    """Stream NDJSON from stdin, applying the query to each line."""
+    """Stream NDJSON from stdin through a persistent jq --unbuffered process."""
     import csv
     import io
     import shutil
@@ -934,6 +1102,7 @@ async def _follow_stdin(query: str, options: dict) -> None:
     exec_format = "json" if options["format"] in ("table", "yaml") else options["format"]
     csv_header = None
     failed = False
+    proc = _spawn_follow_jq(compiled.jq_filter)
 
     try:
         for line_no, raw_line in enumerate(sys.stdin, 1):
@@ -942,8 +1111,29 @@ async def _follow_stdin(query: str, options: dict) -> None:
                 continue
             try:
                 json.loads(line)
-                result = await execute_async(
-                    f"[{line}]", compiled, format=exec_format, limit=options["limit"], validate=False,
+                if proc.poll() is not None:
+                    _close_follow_jq(proc)
+                    proc = _spawn_follow_jq(compiled.jq_filter)
+                assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                proc.stdin.write(f"[{line}]\n".encode("utf-8"))
+                proc.stdin.flush()
+                raw_out = proc.stdout.readline()
+                if not raw_out:
+                    proc.wait(timeout=2)
+                    err_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    _close_follow_jq(proc)
+                    proc = _spawn_follow_jq(compiled.jq_filter)
+                    raise ValueError(
+                        own_check_message(err_text) or err_text or "jq exited unexpectedly"
+                    )
+                stdout = raw_out.decode("utf-8").replace("\r\n", "\n").rstrip("\n")
+                result = _build_result(
+                    stdout,
+                    "",
+                    compiled,
+                    source_path=None,
+                    output_format=exec_format,
+                    limit=options["limit"],
                 )
                 if not result.text or (exec_format == "json" and result.data in ([], None)):
                     continue
@@ -960,11 +1150,13 @@ async def _follow_stdin(query: str, options: dict) -> None:
                     else:
                         sys.stdout.write(csv_text.read())
                 sys.stdout.flush()
-            except (ValueError, RuntimeError) as exc:
+            except (ValueError, RuntimeError, OSError) as exc:
                 _print_log_error(line_no, str(exc))
                 failed = True
     except KeyboardInterrupt:
         pass
+    finally:
+        _close_follow_jq(proc)
     if failed:
         sys.exit(1)
 
@@ -1028,6 +1220,7 @@ async def _run_query(
         limit=options.get("limit"),
         validate=True,
         source_label=source_label,
+        parse_data=False,
     )
     t_exec = time.monotonic()
 
@@ -1219,29 +1412,33 @@ async def _amain(argv: list[str] | None = None):
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jonq",
-        description="Inspect JSON and run readable queries powered by jq.",
+        description=(
+            "Terminal & CI JSON workbench powered by readable jq — "
+            "inspect, find, query, reshape, profile, diff, and validate JSON/NDJSON."
+        ),
         epilog=(
             "Common workflows\n"
             "  jonq data.json\n"
+            '  jonq find response.json "timeout"\n'
             '  jonq response.json "select name, age from users" -t\n'
             '  jonq data.json "select name, age if age > 30"\n'
             "  cat data.json | jonq\n"
             "  jonq profile data.json\n"
-            "  jonq diff old.json new.json\n"
+            "  jonq diff old.json new.json --fail-on breaking\n"
             "  jonq check user_contract\n"
             "  jonq run active_users\n"
             "  jonq -i data.json\n"
             '  cat users.json | jonq "select id, name"\n'
             "  tail -f app.log | jonq --follow \"select level, msg if level = 'error'\"\n"
             '  jonq data.json "select *" --watch\n'
-            "  jonq 'logs/*.json' \"select * if level = 'error'\""
+            "  jonq 'logs/*.json.gz' \"select * if level = 'error'\""
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "source",
         nargs="?",
-        help="Local JSON or NDJSON file, glob, or '-' for stdin",
+        help="Local JSON, NDJSON, or .gz file, glob, or '-' for stdin",
     )
     parser.add_argument("query", nargs="?", help="jonq query string")
     parser.add_argument(
@@ -1367,7 +1564,9 @@ def _options_from_args(args: argparse.Namespace) -> dict:
 async def _run_workbench_command(argv: list[str]) -> None:
     command = argv[0]
     try:
-        if command == "profile":
+        if command == "find":
+            _run_find_command(argv[1:])
+        elif command == "profile":
             _run_profile_command(argv[1:])
         elif command == "diff":
             _run_diff_command(argv[1:])
@@ -1397,18 +1596,126 @@ def _print_log_error(line_no: int, message: str) -> None:
     print(f"Line {line_no}: {message}", file=sys.stderr)
 
 
-def _run_profile_command(argv: list[str]) -> None:
+def _validate_workbench_source(source: str) -> None:
+    if source == "-":
+        return
+    if not os.path.exists(source) and any(char in source for char in "*?"):
+        return
+    validate_input_file(source)
+
+
+def _run_find_command(argv: list[str], *, display_source: str | None = None) -> None:
     parser = argparse.ArgumentParser(
-        prog="jonq profile",
-        description="Profile JSON fields, types, nulls, and missing values.",
+        prog="jonq find",
+        description="Search nested JSON or NDJSON by key name and/or value and print queryable paths.",
     )
-    parser.add_argument("source", help="Local JSON or NDJSON file")
+    parser.add_argument(
+        "first",
+        help="Local JSON/NDJSON/gzip file, glob, '-', or search pattern when reading stdin",
+    )
+    parser.add_argument(
+        "second",
+        nargs="?",
+        help="Search pattern (substring or regex with --regex)",
+    )
+    scope_group = parser.add_mutually_exclusive_group()
+    scope_group.add_argument("--key", action="store_true", help="Match key names only")
+    scope_group.add_argument("--value", action="store_true", help="Match scalar values only")
+    case_group = parser.add_mutually_exclusive_group()
+    case_group.add_argument(
+        "-i", "--ignore-case", action="store_true", help="Force case-insensitive search"
+    )
+    case_group.add_argument(
+        "-s", "--case-sensitive", action="store_true", help="Force case-sensitive search"
+    )
+    parser.add_argument(
+        "-E", "--regex", action="store_true", help="Treat pattern as a regular expression"
+    )
+    parser.add_argument(
+        "-n", "--limit", type=int, default=50, help="Maximum matches to show (0 for unlimited)"
+    )
     parser.add_argument(
         "-f",
         "--format",
         choices=("text", "json"),
         default="text",
         help="Output format",
+    )
+    args = parser.parse_args(argv)
+
+    if args.second is None:
+        if not sys.stdin.isatty():
+            source, pattern = "-", args.first
+        else:
+            parser.error("find requires a source file and search pattern (or pipe JSON via stdin).")
+    else:
+        source, pattern = args.first, args.second
+
+    _validate_workbench_source(source)
+    data, root = load_json_source(source)
+    ignore_case: bool | None = None
+    if args.ignore_case:
+        ignore_case = True
+    elif args.case_sensitive:
+        ignore_case = False
+
+    limit = None if args.limit <= 0 else args.limit
+    matches, truncated = search_json_data(
+        data,
+        pattern,
+        keys_only=args.key,
+        values_only=args.value,
+        regex=args.regex,
+        ignore_case=ignore_case,
+        limit=limit,
+    )
+    label = display_source or source
+    suggestions = suggest_queries_for_matches(
+        label,
+        matches,
+        needle=pattern,
+        root_is_array=(root in {"array", "ndjson"}),
+        regex=args.regex,
+    )
+    if args.format == "json":
+        print(
+            json.dumps(
+                {
+                    "source": label,
+                    "pattern": pattern,
+                    "matches": [m.to_dict() for m in matches],
+                    "truncated": truncated,
+                    "suggested_queries": suggestions,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        print(format_find_results(label, matches, truncated=truncated, suggestions=suggestions))
+
+
+def _run_profile_command(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(
+        prog="jonq profile",
+        description="Profile JSON fields, types, nulls, and missing values.",
+    )
+    parser.add_argument(
+        "source",
+        nargs="?",
+        help="Local JSON, NDJSON, or .gz file, glob, or '-' for stdin",
+    )
+    parser.add_argument(
+        "--from",
+        dest="from_path",
+        help="Profile rows from a nested array path, such as users or [].orders",
+    )
+    parser.add_argument(
+        "-f",
+        "--format",
+        choices=("text", "json", "json-schema"),
+        default="text",
+        help="Output format (text, json, json-schema)",
     )
     parser.add_argument(
         "--max-records",
@@ -1417,10 +1724,20 @@ def _run_profile_command(argv: list[str]) -> None:
     )
     args = parser.parse_args(argv)
 
-    validate_input_file(args.source)
-    profile = build_profile(args.source, max_records=args.max_records)
+    source = args.source
+    if source is None and not sys.stdin.isatty():
+        source = "-"
+    if source is None:
+        parser.error("profile requires a source file, glob, or piped stdin.")
+
+    _validate_workbench_source(source)
+    profile = build_profile(
+        source, max_records=args.max_records, from_path=args.from_path
+    )
     if args.format == "json":
         print(json.dumps(profile.to_dict(), ensure_ascii=False, indent=2))
+    elif args.format == "json-schema":
+        print(json.dumps(profile_to_json_schema(profile), ensure_ascii=False, indent=2))
     else:
         print(format_profile(profile))
 
@@ -1430,8 +1747,18 @@ def _run_diff_command(argv: list[str]) -> None:
         prog="jonq diff",
         description="Compare JSON profiles and show shape drift.",
     )
-    parser.add_argument("old", help="Old/baseline JSON or NDJSON file")
-    parser.add_argument("new", help="New/current JSON or NDJSON file")
+    parser.add_argument("old", help="Old/baseline JSON or NDJSON file, glob, or '-'")
+    parser.add_argument("new", help="New/current JSON or NDJSON file, glob, or '-'")
+    parser.add_argument(
+        "--from",
+        dest="from_path",
+        help="Compare rows from a nested array path in both inputs",
+    )
+    parser.add_argument(
+        "--ignore",
+        action="append",
+        help="Field path to ignore in diff; repeat or pass comma-separated values",
+    )
     parser.add_argument(
         "-f",
         "--format",
@@ -1442,19 +1769,62 @@ def _run_diff_command(argv: list[str]) -> None:
     parser.add_argument(
         "--fail-on-change",
         action="store_true",
-        help="Exit with status 1 when profile changes are found",
+        help="Exit with status 1 when any profile changes are found",
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=("change", "breaking"),
+        help="Exit with status 1 on any change or only breaking changes",
     )
     args = parser.parse_args(argv)
 
-    validate_input_file(args.old)
-    validate_input_file(args.new)
-    diff = compare_profiles(build_profile(args.old), build_profile(args.new))
+    if args.old == "-" and args.new == "-":
+        raise ValueError("diff cannot read both inputs from stdin ('-').")
+
+    _validate_workbench_source(args.old)
+    _validate_workbench_source(args.new)
+    diff = compare_profiles(
+        build_profile(args.old, from_path=args.from_path),
+        build_profile(args.new, from_path=args.from_path),
+        ignore=args.ignore,
+    )
     if args.format == "json":
         print(json.dumps(diff.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(format_diff(diff))
-    if args.fail_on_change and diff.has_changes():
+    fail_mode = args.fail_on or ("change" if args.fail_on_change else None)
+    if fail_mode == "change" and diff.has_changes():
         sys.exit(1)
+    if fail_mode == "breaking" and diff.has_breaking_changes():
+        sys.exit(1)
+
+
+def _parse_single_colon_pairs(values: list[str], *, flag: str, example: str) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for raw in values:
+        if ":" not in raw:
+            raise ValueError(f"{flag} expects field:spec, for example {example}")
+        path, spec = raw.split(":", 1)
+        path = path.strip()
+        spec = spec.strip()
+        if not path or not spec:
+            raise ValueError(f"{flag} expects field:spec, for example {example}")
+        mapping[path] = spec
+    return mapping
+
+
+def _default_contract_name(source: str, from_path: str | None) -> str:
+    import re as _re
+
+    if from_path:
+        base = _re.sub(r"[^A-Za-z0-9_]+", "_", from_path).strip("_")
+        if base:
+            return f"{base}_contract"
+    if source == "-":
+        return "stdin_contract"
+    stem = os.path.splitext(os.path.basename(source))[0]
+    cleaned = _re.sub(r"[^A-Za-z0-9_]+", "_", stem).strip("_")
+    return f"{cleaned}_contract" if cleaned else "payload_contract"
 
 
 async def _run_check_command(argv: list[str]) -> None:
@@ -1470,11 +1840,30 @@ async def _run_check_command(argv: list[str]) -> None:
         help="Path to jonq.yaml",
     )
     parser.add_argument("--all", action="store_true", help="Run all configured checks")
-    parser.add_argument("--source", help="Source file for an inline check")
+    parser.add_argument(
+        "--init",
+        action="store_true",
+        help="Generate a starter jonq.yaml check contract from a sample payload",
+    )
+    parser.add_argument(
+        "--name",
+        help="Check name to use with --init",
+    )
+    parser.add_argument("--source", help="Source file, glob, or '-' for an inline check")
+    parser.add_argument(
+        "--from",
+        dest="from_path",
+        help="Check rows from a nested array path, such as users or [].orders",
+    )
     parser.add_argument(
         "--require",
         action="append",
         help="Required field path; repeat or pass comma-separated values",
+    )
+    parser.add_argument(
+        "--forbid",
+        action="append",
+        help="Field path that must not appear; repeat or pass comma-separated values",
     )
     parser.add_argument(
         "--no-null",
@@ -1487,6 +1876,29 @@ async def _run_check_command(argv: list[str]) -> None:
         action="append",
         help="Type expectation such as field:string or field=number|string",
     )
+    parser.add_argument(
+        "--enum",
+        dest="enums",
+        action="append",
+        help="Allowed values such as status:active|pending|disabled",
+    )
+    parser.add_argument(
+        "--pattern",
+        dest="patterns",
+        action="append",
+        help="Regex pattern for string values such as email:^[^@]+@[^@]+$",
+    )
+    parser.add_argument(
+        "--range",
+        dest="ranges",
+        action="append",
+        help="Numeric bounds such as age:0..150 or price:0..",
+    )
+    parser.add_argument(
+        "--unique",
+        action="append",
+        help="Field path whose non-null values must be unique across records",
+    )
     parser.add_argument("--min-count", type=int, help="Minimum record count")
     parser.add_argument("--max-count", type=int, help="Maximum record count")
     parser.add_argument(
@@ -1498,12 +1910,37 @@ async def _run_check_command(argv: list[str]) -> None:
     )
     args = parser.parse_args(argv)
 
+    if args.init:
+        source = args.source or args.target
+        if source is None and not sys.stdin.isatty():
+            source = "-"
+        if not source:
+            raise ValueError("--init requires a source file, glob, or piped stdin.")
+        _validate_workbench_source(source)
+        profile = build_profile(source, from_path=args.from_path)
+        contract_name = args.name or _default_contract_name(source, args.from_path)
+        print(
+            generate_check_yaml(
+                profile,
+                name=contract_name,
+                source=source,
+                from_path=args.from_path,
+            )
+        )
+        return
+
     inline_requested = any(
         (
             args.source,
+            args.from_path,
             args.require,
+            args.forbid,
             args.no_null,
             args.types,
+            args.enums,
+            args.patterns,
+            args.ranges,
+            args.unique,
             args.min_count is not None,
             args.max_count is not None,
         )
@@ -1547,20 +1984,41 @@ async def _run_check_command(argv: list[str]) -> None:
 
 def _inline_check_spec(args: argparse.Namespace) -> dict:
     source = args.source or args.target
+    if not source and not sys.stdin.isatty():
+        source = "-"
     if not source:
-        raise ValueError("Inline checks need a source file.")
+        raise ValueError("Inline checks need a source file, glob, or piped stdin.")
     spec: dict[str, object] = {"source": source}
+    if args.from_path:
+        spec["from"] = args.from_path
     if args.require:
         spec["require"] = normalize_list(args.require)
+    if args.forbid:
+        spec["forbid"] = normalize_list(args.forbid)
     if args.no_null:
         spec["no_null"] = normalize_list(args.no_null)
     if args.types:
         spec["types"] = _parse_type_expectations(args.types)
+    if args.enums:
+        spec["enum"] = _parse_single_colon_pairs(
+            args.enums, flag="--enum", example="status:active|pending"
+        )
+    if args.patterns:
+        spec["pattern"] = _parse_single_colon_pairs(
+            args.patterns, flag="--pattern", example="email:^[^@]+@[^@]+$"
+        )
+    if args.ranges:
+        spec["ranges"] = _parse_single_colon_pairs(
+            args.ranges, flag="--range", example="age:0..150"
+        )
+    if args.unique:
+        spec["unique"] = normalize_list(args.unique)
     if args.min_count is not None:
         spec["min_count"] = args.min_count
     if args.max_count is not None:
         spec["max_count"] = args.max_count
-    if len(spec) == 1:
+    assertion_keys = set(spec) - {"source", "from"}
+    if not assertion_keys:
         raise ValueError("Inline checks need at least one assertion.")
     return spec
 
@@ -1585,18 +2043,48 @@ async def _profile_for_check_spec(name: str, spec: dict) -> object:
     source = spec.get("source")
     if not source:
         raise ValueError(f"Check '{name}' needs a source.")
-    validate_input_file(source)
+    _validate_workbench_source(source)
+    from_path = spec.get("from") or spec.get("from_path")
 
     query = spec.get("query")
     if query:
-        result = await execute_async(source, query, format="json", validate=True)
+        with _prepare_query_input(source) as json_file:
+            validate_input_file(json_file)
+            result = await execute_async(
+                json_file, query, format="json", validate=True, source_label=source
+            )
         return build_profile_from_data(
             result.data,
             source=f"{source} | {query}",
             root="query",
+            from_path=from_path,
         )
 
-    return build_profile(source)
+    return build_profile(source, from_path=from_path)
+
+
+def _apply_query_vars(query: str, raw_vars: list[str] | None) -> str:
+    import re as _re
+
+    variables: dict[str, str] = {}
+    for item in raw_vars or ():
+        if "=" not in item:
+            raise ValueError(f"--var expects KEY=VALUE, got {item!r}.")
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"--var expects a non-empty variable name, got {item!r}.")
+        variables[key] = value
+
+    def replace(match: _re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in variables:
+            raise ValueError(
+                f"Query template requires variable '{name}'. Pass --var {name}=VALUE."
+            )
+        return variables[name]
+
+    return _re.sub(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}", replace, query)
 
 
 async def _run_named_query_command(argv: list[str]) -> None:
@@ -1605,6 +2093,22 @@ async def _run_named_query_command(argv: list[str]) -> None:
         description="Run a named query from jonq.yaml.",
     )
     parser.add_argument("name", help="Named query from jonq.yaml")
+    parser.add_argument(
+        "source_override",
+        nargs="?",
+        help="Optional source file, glob, or '-' overriding jonq.yaml",
+    )
+    parser.add_argument(
+        "--source",
+        dest="source_flag",
+        help="Override configured source file, glob, or '-'",
+    )
+    parser.add_argument(
+        "--var",
+        dest="vars",
+        action="append",
+        help="Substitute {{key}} placeholders in the query, e.g. --var min_age=30",
+    )
     parser.add_argument(
         "-c",
         "--config",
@@ -1618,6 +2122,9 @@ async def _run_named_query_command(argv: list[str]) -> None:
         help="Override configured output format",
     )
     parser.add_argument("-r", "--raw", "--raw-output", dest="raw_output", action="store_true")
+    parser.add_argument("-s", "--stream", dest="streaming", action="store_true", help="Streaming mode")
+    parser.add_argument("--ndjson", action="store_true", help="Force NDJSON mode")
+    parser.add_argument("-n", "--limit", type=int, help="Override configured row limit")
     parser.add_argument("-p", "--pretty", action="store_true", help="Pretty-print JSON")
     parser.add_argument("-o", "--out", help="Write output to file")
     parser.add_argument("--jq", dest="show_jq", action="store_true", help="Print jq")
@@ -1633,17 +2140,21 @@ async def _run_named_query_command(argv: list[str]) -> None:
     spec = queries[args.name]
     if not isinstance(spec, dict):
         raise ValueError(f"Query '{args.name}' must be a mapping.")
-    source = spec.get("source")
-    query = spec.get("query")
-    if not source or not query:
+    source = args.source_flag or args.source_override or spec.get("source")
+    raw_query = spec.get("query")
+    if not source or not raw_query:
         raise ValueError(f"Query '{args.name}' needs source and query.")
+    query = _apply_query_vars(str(raw_query), args.vars)
 
     fmt = args.format or spec.get("format") or "json"
+    streaming = bool(args.streaming or spec.get("streaming") or spec.get("stream"))
+    ndjson = bool(args.ndjson or spec.get("ndjson"))
+    limit = args.limit if args.limit is not None else spec.get("limit")
     options = {
         "format": fmt,
-        "streaming": False,
-        "ndjson": False,
-        "limit": spec.get("limit"),
+        "streaming": streaming,
+        "ndjson": ndjson,
+        "limit": limit,
         "out": args.out or spec.get("out"),
         "show_jq": args.show_jq,
         "explain": args.explain,
@@ -1657,10 +2168,17 @@ async def _run_named_query_command(argv: list[str]) -> None:
     if options.get("raw_output") and options["format"] != "json":
         raise ValueError("--raw/--raw-output can only be used with JSON output.")
 
-    with _prepare_query_input(source) as json_file:
+    with _prepare_query_input(source, ndjson=ndjson, streaming=streaming) as json_file:
         validate_input_file(json_file)
-        result = await _run_query(json_file, query, options, source_label=source)
-        _write_query_output(result, options)
+        if (
+            streaming and options["format"] in {"json", "jsonl"}
+            and not options["explain"] and not options["show_jq"]
+            and (options["limit"] is None or options["limit"] >= 0)
+        ):
+            await _write_streaming_query(json_file, query, options, source_label=source)
+        else:
+            result = await _run_query(json_file, query, options, source_label=source)
+            _write_query_output(result, options)
 
 
 def print_help():

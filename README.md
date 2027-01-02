@@ -2,9 +2,20 @@
 
 <img src="docs/source/_static/jonq.png" alt="" width="96" align="right" />
 
-Inspect and reshape JSON with a jq-powered CLI. Explore unfamiliar payloads, write SQL-like queries, and export a table, CSV, or JSONL. You can also check JSON shape in CI.
+**The terminal & CI JSON workbench powered by readable `jq`.** Inspect unfamiliar payloads, find deeply buried keys or values, query and reshape nested JSON/NDJSON/gzip files, profile field coverage, diff breaking shape drift, and enforce payload contracts in CI — with `--jq` and `--explain` whenever you want to drop straight into raw `jq`.
 
-[Try from source](#from-source) · [JSON quick start](#quick-start) · [Documentation](https://jonq.readthedocs.io) · [PyPI releases](https://pypi.org/project/jonq/) · [CI](https://github.com/duriantaco/jonq/actions)
+[What it's used for](#what-jonq-is-used-for) · [Where jonq stands](#where-jonq-stands) · [Quick start](#quick-start) · [Profile, diff & check](#profile-diff-and-check) · [Documentation](https://jonq.readthedocs.io) · [PyPI releases](https://pypi.org/project/jonq/) · [CI](https://github.com/duriantaco/jonq/actions)
+
+## What jonq Is Used For
+
+- **Inspect unfamiliar API responses & config dumps**: Run `jonq response.json` with no query to see root shape, field types, sample values, and runnable query suggestions — or `jonq find response.json "timeout"` to locate any key or value at any nesting depth.
+- **Filter, reshape, and aggregate nested JSON/NDJSON/gzip without wrestling raw `jq`**: Use readable SQL-like `select`, `select * except (...)`, `from`, `where` (with scalar functions, arithmetic, `ilike`, regex `matches`, `not in`), `group by`/`having`, multi-column `sort`/`order by`, `limit`/`offset`, and shaping functions (`join`, `split`, `replace`, `substr`, `coalesce`, `case`).
+- **Convert JSON straight into the format your next step needs**: Aligned terminal tables (`-t`), CSV, JSONL, YAML, pretty colorized JSON, or raw unquoted values (`-r`) for shell pipelines.
+- **Profile payload coverage & export JSON Schema**: `jonq profile` reports present/null/missing counts and type conflicts across nested arrays (`--from users`) and exports an inferred Draft 2020-12 schema (`--format json-schema`).
+- **Catch breaking API & payload drift in CI**: `jonq diff old.json new.json --from users --fail-on breaking` fails CI on removed fields, type changes, or newly optional/nullable keys while allowing additive fields.
+- **Enforce lightweight payload contracts & reusable workflows**: Bootstrap `jonq.yaml` with `jonq check --init`, validate `require`, `forbid`, `types`, `no_null`, `enum`, `pattern`, `ranges`, and `unique` in CI, and rerun parameterized queries via `jonq run NAME --var key=val`.
+- **Tail live logs & explore interactively**: Stream live NDJSON through a persistent `jq --unbuffered` process (`--follow`), query compressed `.json.gz`/`.ndjson.gz` files directly, or explore in an interactive REPL (`-i`) with `.schema`, `.profile`, `.find`, `.format`, `.jq`, and `.save`.
+- **Stay lock-in free**: `--jq` and `--explain` always show the exact generated `jq` filter, and a small Python API (`query`, `execute`, `compile_query`) lets you reuse the same queries in scripts.
 
 ## From Source
 
@@ -31,6 +42,27 @@ Check that `jq` is available before running SQL-like queries.
 ```bash
 jq --version
 ```
+
+## Where jonq Stands
+
+`jonq` sits between raw `jq` and heavyweight SQL or schema-validation stacks. It owns the day-to-day **local JSON & CI workbench** workflow:
+
+> **Inspect** an unknown payload → **Query & reshape** nested rows → **Profile** field coverage & types → **Diff** breaking drift → **Check** payload contracts in CI.
+
+| Tool category | When to use them | Where `jonq` stands instead |
+|---------------|------------------|-----------------------------|
+| **Raw `jq`** | Arbitrary Turing-complete transforms, custom recursive filters, jq modules | Readable `select ... from ... where ...` compiled to safe `jq` (numeric guards, `false`-preserving `coalesce`, typo repair, table/CSV/JSONL output) with `--jq` and `--explain` so you are never locked in |
+| **`duckdb` / `sqlite` / analytics DBs** | Multi-table joins, window functions, Parquet, GB-scale analytical workloads | Instant shell inspection, nested JSON reshaping, and lightweight CI shape checks with zero database setup |
+| **`gron` / `jello` / `dasel` / `yq`** | Grep-friendly path flattening, Python expressions, or multi-format config editing | One cohesive workflow spanning discovery (`inspect` / `profile`), SQL-like querying, breaking-drift `diff`, and declarative `jonq.yaml` checks |
+| **JSON Schema validators (`ajv`, `check-jsonschema`)** | Formal Draft 2020-12 spec validation (`$ref`, `oneOf`, external schema registries) | Infer contracts straight from real payloads (`check --init`), gate breaking drift (`diff --fail-on breaking`), run readable CI checks (`require`, `forbid`, `types`, `enum`, `pattern`, `ranges`, `unique`), or export an inferred JSON Schema (`profile --format json-schema`) |
+
+**Explicit product boundaries (what `jonq` is not):**
+- **Not a network client**: `jonq` works on local files, globs, and piped stdin (`curl ... | jonq`).
+- **Not a database or ETL engine**: no joins, window functions, or external connectors.
+- **Not a domain-specific log or security scanner**: stays general-purpose across any JSON or NDJSON payload.
+- **Not a walled garden**: `--jq` and `--explain` always show the underlying `jq` filter so you can graduate to raw `jq` anytime.
+
+See the full positioning guide and side-by-side jq comparisons in [docs/source/comparison.rst](docs/source/comparison.rst).
 
 ## Quick Start
 
@@ -123,27 +155,33 @@ jonq users.json "select name if age > 30" --explain
 ## Query Syntax
 
 ```text
-select [distinct] <fields>
+select [distinct] <fields> | select * except (<fields>)
   [from <path>]
   [if|where <condition>]
   [group by <fields> [having <condition>]]
-  [sort <field> [asc|desc]]
-  [limit N]
+  [sort|order by <field> [asc|desc], ...]
+  [limit N] [offset M]
 ```
 
 Examples:
 
 ```bash
 jonq users.json "select *"
+jonq users.json "select * except (password, internal_notes)"
 jonq users.json "select name as full_name, age"
 jonq users.json "select name if city in ('New York', 'Chicago')"
+jonq users.json "select name where status not in ('deleted', 'draft')"
 jonq users.json "select name where age > 30"
+jonq users.json "select name where upper(trim(city)) = 'NEW YORK'"
+jonq users.json "select name where length(tags) > 1 and price * qty >= 100"
 jonq users.json "select name if not age > 30"
-jonq users.json "select name if name like 'Al%'"
+jonq users.json "select name if name ilike 'al%'"
+jonq users.json "select name if email matches '^[^@]+@gmail\\.com$'"
 jonq users.json "select name if age between 25 and 35"
 jonq users.json "select city, count(*) as count group by city"
 jonq users.json "select city, avg(age) as avg_age group by city having avg_age > 30"
-jonq users.json "select name, age sort age desc limit 2"
+jonq users.json "select name, city, age sort city asc, age desc limit 10 offset 5"
+jonq users.json "select name, age order by age desc limit 2"
 ```
 
 ## Fields and Expressions
@@ -201,12 +239,12 @@ Common functions:
 
 | Category | Functions |
 |----------|-----------|
-| Strings | `upper`, `lower`, `length`, `trim`, `ltrim`, `rtrim` |
+| Strings | `upper`, `lower`, `length`, `trim`, `ltrim`, `rtrim`, `split`, `join`, `replace`, `substr` |
 | Math | `round`, `abs`, `ceil`, `floor` |
 | Casting | `int`, `float`, `str`, `string`, `type` |
 | Dates | `todate`, `fromdate`, `date`, `timestamp` |
-| JSON/arrays | `keys`, `values`, `tojson`, `fromjson`, `reverse`, `sort`, `unique`, `flatten` |
-| Nulls | `coalesce`, `is null`, `is not null` |
+| JSON/arrays | `keys`, `values`, `tojson`, `fromjson`, `reverse`, `sort`, `unique`, `flatten`, `join` |
+| Nulls | `coalesce`, `default`, `is null`, `is not null` |
 
 ## Output Formats
 
@@ -268,11 +306,11 @@ Glob:
 jonq 'logs/*.json' "select * if level = 'error'"
 ```
 
-NDJSON file:
+NDJSON or gzipped `.json.gz` / `.ndjson.gz` file:
 
 ```bash
 jonq app.ndjson
-jonq app.ndjson "select level, message if level = 'error'"
+jonq app.ndjson.gz "select level, message if level = 'error'" -t
 ```
 
 Use `--ndjson` to make the input format explicit when piping records.
@@ -281,11 +319,23 @@ Use `--ndjson` to make the input format explicit when piping records.
 cat app.ndjson | jonq --ndjson "select level, message"
 ```
 
-Follow live NDJSON from stdin:
+Follow live NDJSON from stdin (runs through a single persistent `jq --unbuffered` process):
 
 ```bash
 tail -f app.ndjson | jonq --follow "select level, message if level = 'error'" -t
 ```
+
+## Find Keys Or Values In Deeply Nested JSON
+
+When you do not know where a key or value lives inside a large payload, search it with `find`:
+
+```bash
+jonq find response.json "timeout"
+jonq find response.json --key email
+cat response.json | jonq find "50[0-9]" --regex
+```
+
+`find` searches keys and scalar values at any nesting depth (smart-case by default, or `-i` / `-s`), prints exact paths and matched values, and suggests runnable `jonq` queries.
 
 ## Inspect Before Querying
 
@@ -323,52 +373,69 @@ Suggested queries:
 
 ## Profile, Diff, And Check
 
-Use `profile` when you need more than the quick no-query inspect view:
+Use `profile` when you need a contract-level view of field coverage, nullability, and types. Add `--from` to scope into a nested array, or pipe JSON/NDJSON via stdin:
 
 ```bash
-jonq profile response.json
+jonq profile response.json --from users
+cat response.json | jonq profile --from users
 ```
 
-It reports each discovered path, inferred types, present count, null count, missing count, and a sample value. Use JSON output when another tool needs the profile:
+It reports each discovered path, inferred types, present count, null count, missing count, and a sample value. Export structured JSON or an inferred Draft 2020-12 JSON Schema when another tool needs it:
 
 ```bash
-jonq profile response.json --format json
+jonq profile response.json --from users --format json
+jonq profile response.json --from users --format json-schema
 ```
 
-Compare two payload shapes with `diff`:
+Compare two payload shapes with `diff`. Use `--ignore` for volatile fields and `--fail-on breaking` in CI to catch removed fields, type changes, or fields that became optional/nullable while allowing additive fields:
 
 ```bash
-jonq diff old-response.json new-response.json
+jonq diff old-response.json new-response.json --from users
+jonq diff old-response.json new-response.json --from users --ignore request_id --fail-on breaking
 jonq diff old-response.json new-response.json --fail-on-change
 ```
 
-Run one-off checks from flags:
+Bootstrap a starter `jonq.yaml` contract directly from a golden payload:
 
 ```bash
-jonq check response.json \
+jonq check --init response.json --from users > jonq.yaml
+```
+
+Run one-off checks from flags (including `require`, `forbid`, `type`, `no-null`, `enum`, `pattern`, `range`, `unique`, and count bounds):
+
+```bash
+jonq check response.json --from users \
   --require id,email,status \
+  --forbid password,secret \
   --type id:number \
   --type email:string \
   --no-null id,email \
+  --enum status:active|pending|disabled \
+  --pattern email:'^[^@]+@[^@]+$' \
+  --range age:0..150 \
+  --unique id \
   --min-count 1
 ```
 
-Or save queries and checks in `jonq.yaml`:
+Or save reusable queries (with optional `{{var}}` placeholders) and checks in `jonq.yaml`:
 
 ```yaml
 queries:
-  active_users:
-    source: users.json
-    query: select id, email, status if status = 'active'
+  users_by_status:
+    source: response.json
+    query: select id, email, status from users where status = '{{status}}'
     format: table
 
 checks:
   user_contract:
-    source: users.json
+    source: response.json
+    from: users
     require:
       - id
       - email
       - status
+    forbid:
+      - password
     types:
       id: number
       email: string
@@ -376,13 +443,24 @@ checks:
     no_null:
       - id
       - email
+    enum:
+      status: [active, pending, disabled]
+    pattern:
+      email: "^[^@]+@[^@]+$"
+    ranges:
+      age:
+        min: 0
+        max: 150
+    unique:
+      - id
     min_count: 1
 ```
 
-Then run the saved workflow:
+Then run the saved workflow (optionally overriding the source file or substituting variables):
 
 ```bash
-jonq run active_users
+jonq run users_by_status --var status=active
+jonq run users_by_status prod-response.json --var status=active
 jonq check user_contract
 jonq check --all
 ```
@@ -406,7 +484,7 @@ Watch mode reruns a query when a file changes:
 jonq data.json "select name, age" --watch
 ```
 
-Interactive mode provides history and field-aware completion:
+Interactive mode provides history, field-aware completion, and dot-commands (`.schema`, `.profile`, `.find`, `.format`, `.limit`, `.jq`, `.explain`, `.save`):
 
 ```bash
 jonq -i data.json
@@ -455,10 +533,11 @@ Workbench commands:
 
 | Command | Description |
 |---------|-------------|
-| `jonq profile FILE` | Show field paths, types, present/null/missing counts, and samples |
-| `jonq diff OLD NEW` | Compare two JSON profiles and show shape drift |
-| `jonq check [NAME\|FILE]` | Run named checks from `jonq.yaml` or inline flag-based checks |
-| `jonq run NAME` | Run a named query from `jonq.yaml` |
+| `jonq find [SOURCE] PATTERN [--key\|--value] [--regex]` | Search keys and values at any depth and suggest runnable queries |
+| `jonq profile [SOURCE] [--from PATH] [-f text\|json\|json-schema]` | Show field paths, types, present/null/missing counts, samples, or inferred JSON Schema |
+| `jonq diff OLD NEW [--from PATH] [--ignore FIELDS] [--fail-on change\|breaking]` | Compare two JSON profiles and catch shape or breaking drift |
+| `jonq check [NAME\|SOURCE] [--init] [--from PATH]` | Run named checks from `jonq.yaml`, inline contract assertions, or generate a starter contract with `--init` |
+| `jonq run NAME [SOURCE] [--var KEY=VAL]` | Run a named query from `jonq.yaml` with optional source override and template variables |
 
 Query options:
 

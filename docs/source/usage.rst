@@ -14,6 +14,7 @@ Run ``jonq`` with the following syntax:
 .. code-block:: bash
 
    jonq <path/to/json_file> "<query>" [options]
+   jonq find [path/to/json_file] "<pattern>"
    jonq profile <path/to/json_file>
    jonq diff <old.json> <new.json>
    jonq check [check_name|path/to/json_file]
@@ -79,7 +80,7 @@ The ``jonq`` query syntax mirrors SQL but is tailored for JSON. Here's the full 
 
 .. code-block:: sql
 
-   select [distinct] <fields> [from <path>] [if|where <condition>] [group by <fields> [having <condition>]] [sort <field> [asc|desc]] [limit N]
+   select [distinct] <fields> | select * except (<fields>) [from <path>] [if|where <condition>] [group by <fields> [having <condition>]] [sort|order by <field> [asc|desc], ...] [limit N] [offset M]
 
 - **``<fields>``**: Fields to select (e.g., ``name``, ``age``), including aliases, expressions, or aggregations.
 - **``distinct``**: Optional keyword to return only unique rows.
@@ -87,7 +88,7 @@ The ``jonq`` query syntax mirrors SQL but is tailored for JSON. Here's the full 
 - **``if <condition>`` / ``where <condition>``**: Optional filter (e.g., ``age > 30``).
 - **``group by <fields>``**: Optional grouping (e.g., ``group by city``).
 - **``having <condition>``**: Optional filter on grouped results (e.g., ``having count > 2``).
-- **``sort <field>``**: Optional sorting field (e.g., ``sort age``).
+- **``sort <field>`` / ``order by <field>``**: Optional sorting field (e.g., ``sort age`` or ``order by age``).
 - **``asc|desc``**: Optional sort direction (default: ``asc``).
 - **``limit N``**: Optional number of results (e.g., ``limit 5``).
 
@@ -99,13 +100,14 @@ You can select specific fields, all fields, or even compute new values from your
 Selecting Fields
 ~~~~~~~~~~~~~~~~~
 
-- **All Fields (``*``):**
+- **All Fields (``*``) and Exclusions (``except``):**
 
   .. code-block:: bash
 
      jonq data.json "select *"
+     jonq data.json "select * except (secret, metadata.internal)"
 
-  Retrieves all top-level fields in each JSON object.
+  Retrieves all top-level fields, optionally dropping noisy or sensitive keys.
 
 - **Specific Fields:**
 
@@ -186,6 +188,10 @@ Transform string values with built-in functions:
    jonq data.json "select upper(name) as name_upper"     # ALICE, BOB, ...
    jonq data.json "select lower(city) as city_lower"     # new york, ...
    jonq data.json "select length(name) as name_len"      # 5, 3, ...
+   jonq data.json "select join(tags, ', ') as tags"      # array -> string
+   jonq data.json "select split(email, '@') as parts"    # string -> array
+   jonq data.json "select replace(url, 'https://', '') as path"
+   jonq data.json "select substr(created_at, 0, 10) as day"
 
 Math Functions
 ~~~~~~~~~~~~~~~
@@ -317,6 +323,18 @@ Basic Filtering
 
      jonq data.json "select name if city = 'New York'"
 
+- **Functions and Expressions in Filters:**
+
+  .. code-block:: bash
+
+     jonq data.json "select name where upper(trim(city)) = 'NEW YORK'"
+     jonq data.json "select name where length(tags) > 1 and price * qty >= 100"
+     jonq data.json "select name where coalesce(retries, 0) >= 3"
+
+  Scalar functions and arithmetic inside ``if`` / ``where`` are null- and
+  type-safe (missing, ``null``, non-numeric, or divide-by-zero operands evaluate
+  to ``null`` without crashing). Cross-row aggregates belong in ``having``.
+
 Logical Operators
 ~~~~~~~~~~~~~~~~~~
 
@@ -343,13 +361,14 @@ Combine conditions with ``and``, ``or``, and parentheses:
 Advanced Operators
 ~~~~~~~~~~~~~~~~~~~
 
-- **IN (Set membership):**
+- **IN / NOT IN (Set membership):**
 
   .. code-block:: bash
 
      jonq data.json "select * if city in ('New York', 'Chicago', 'Los Angeles')"
+     jonq data.json "select * where status not in ('draft', 'deleted')"
 
-  Matches values in the given set.
+  Matches values in (or absent from) the given set.
 
 - **NOT (Logical negation):**
 
@@ -359,19 +378,18 @@ Advanced Operators
 
   Negates the condition.
 
-- **LIKE (Pattern matching):**
+- **LIKE / ILIKE / MATCHES (Pattern and regex matching):**
 
   .. code-block:: bash
 
-     jonq data.json "select * if name like 'Al'"       # exactly "Al"
-     jonq data.json "select * if name like 'Al%'"      # starts with "Al"
-     jonq data.json "select * if name like '%ice'"      # ends with "ice"
-     jonq data.json "select * if name like '%li%'"      # contains "li"
-     jonq data.json "select * if name like 'A%n'"      # starts with "A" and ends with "n"
+     jonq data.json "select * if name like 'Al%'"            # case-sensitive starts with "Al"
+     jonq data.json "select * if name ilike '%alice%'"       # case-insensitive contains "alice"
+     jonq data.json "select * if email not like '%@test.com'"
+     jonq data.json "select * if message matches 'timeout|50[0-9]'"
+     jonq data.json "select * if message ~ '^ERR-'"
 
-  Matching is case-sensitive and covers the whole string or number.
-  Only ``%`` is special. It matches zero or more characters, including newlines.
-  To find a substring, put ``%`` on both sides of it.
+  ``like`` and ``ilike`` match the whole value with ``%`` standing for any
+  characters. ``matches`` (or ``~``) evaluates a regular expression.
 
 - **BETWEEN (Numeric Ranges):**
 
@@ -413,6 +431,13 @@ Control the order and number of results.
      jonq data.json "select name, age sort age desc 3"
 
   Returns the top 3 results sorted by ``age`` descending.
+
+- **Multi-column Sort & Offset:**
+
+  .. code-block:: bash
+
+     jonq data.json "select name, city, age sort city asc, age desc limit 10 offset 5"
+     jonq data.json "select name, age order by age desc offset 2"
 
 - **Standalone Limit:**
 
@@ -582,56 +607,78 @@ This shows root type information, nested fields with inferred types, a truncated
 Profile, Diff, And Check
 -------------------------
 
-Use ``profile`` when you need a fuller contract-oriented view of a payload:
+Use ``profile`` when you need a fuller contract-oriented view of a payload. Pass
+``--from`` to profile a nested array, or pipe JSON/NDJSON via stdin:
 
 .. code-block:: bash
 
-   jonq profile response.json
+   jonq profile response.json --from users
+   cat response.json | jonq profile --from users
 
 The profile shows each discovered path, inferred types, how many records contain
 that path, how many records contain ``null``, how many records are missing it,
-and a sample value. Use JSON output when another tool or CI job needs to consume
-the profile:
+and a sample value. Export structured JSON or an inferred Draft 2020-12 JSON
+Schema when another tool or CI job needs to consume it:
 
 .. code-block:: bash
 
-   jonq profile response.json --format json
+   jonq profile response.json --from users --format json
+   jonq profile response.json --from users --format json-schema
 
-Compare two payload shapes with ``diff``:
+Compare two payload shapes with ``diff``. Use ``--ignore`` to skip volatile
+fields and ``--fail-on breaking`` in CI to fail only on breaking changes
+(removed fields, type changes, or fields becoming optional/nullable) while
+allowing additive fields:
 
 .. code-block:: bash
 
-   jonq diff old-response.json new-response.json
+   jonq diff old-response.json new-response.json --from users
+   jonq diff old-response.json new-response.json --from users --ignore request_id --fail-on breaking
    jonq diff old-response.json new-response.json --fail-on-change
+
+Bootstrap a starter ``jonq.yaml`` check contract directly from a golden sample:
+
+.. code-block:: bash
+
+   jonq check --init response.json --from users > jonq.yaml
 
 Run quick inline checks from flags:
 
 .. code-block:: bash
 
-   jonq check response.json \
+   jonq check response.json --from users \
      --require id,email,status \
+     --forbid password \
      --type id:number \
      --type email:string \
      --no-null id,email \
+     --enum status:active|pending|disabled \
+     --pattern email:'^[^@]+@[^@]+$' \
+     --range age:0..150 \
+     --unique id \
      --min-count 1
 
-For repeatable workflows, save named queries and checks in ``jonq.yaml``:
+For repeatable workflows, save named queries (with optional ``{{var}}``
+placeholders) and checks in ``jonq.yaml``:
 
 .. code-block:: yaml
 
    queries:
-     active_users:
-       source: users.json
-       query: select id, email, status if status = 'active'
+     users_by_status:
+       source: response.json
+       query: select id, email, status from users where status = '{{status}}'
        format: table
 
    checks:
      user_contract:
-       source: users.json
+       source: response.json
+       from: users
        require:
          - id
          - email
          - status
+       forbid:
+         - password
        types:
          id: number
          email: string
@@ -639,13 +686,24 @@ For repeatable workflows, save named queries and checks in ``jonq.yaml``:
        no_null:
          - id
          - email
+       enum:
+         status: [active, pending, disabled]
+       pattern:
+         email: "^[^@]+@[^@]+$"
+       ranges:
+         age:
+           min: 0
+           max: 150
+       unique:
+         - id
        min_count: 1
 
-Then run the saved workflow:
+Then run the saved workflow (with optional source overrides and variables):
 
 .. code-block:: bash
 
-   jonq run active_users
+   jonq run users_by_status --var status=active
+   jonq run users_by_status prod-response.json --var status=active
    jonq check user_contract
    jonq check --all
 
@@ -669,7 +727,7 @@ Launch an interactive session with tab completion and persistent history:
    [{"id":1,"name":"Alice","age":30,"city":"New York"}]
    jonq> quit
 
-Features: tab completion for field names + keywords, persistent history (``~/.jonq_history``), up/down arrow recall.
+Features: tab completion for field names + keywords + dot-commands, persistent history (``~/.jonq_history``), up/down arrow recall, and interactive dot-commands (``.schema``, ``.profile [FROM]``, ``.find <pattern>``, ``.format <fmt>``, ``.limit <N|off>``, ``.jq``, ``.explain``, ``.save <path>``, ``.help``).
 
 Watch Mode
 -----------
@@ -682,6 +740,16 @@ Re-run a query automatically whenever the file changes:
 
 Multiple Input Sources
 -----------------------
+
+**Compressed (.gz) Files:**
+
+Gzipped ``.json.gz``, ``.ndjson.gz``, and ``.jsonl.gz`` files are decompressed
+automatically across queries, inspect, ``find``, ``profile``, ``diff``,
+``check``, and ``run``:
+
+.. code-block:: bash
+
+   jonq logs.ndjson.gz "select ts, level, message where level = 'error'" -t
 
 **Multi-File Glob:**
 

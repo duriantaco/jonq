@@ -4,7 +4,6 @@ import time
 import os
 import tempfile
 import json as stdlib_json
-import aiofiles
 from jonq.json_utils import dumps, loads
 from jonq.stream_utils import (
     iter_json_array_chunks,
@@ -110,11 +109,14 @@ class TestJsonOptimization:
             
         try:
             async def process_chunk_async(chunk_file):
-                async with aiofiles.open(chunk_file, 'r') as f:
-                    data = loads(await f.read())
-                    for item in data:
-                        item["id"] *= 2
-                    return dumps(data)
+                def _read_file():
+                    with open(chunk_file, 'r', encoding='utf-8') as f:
+                        return f.read()
+
+                data = loads(await asyncio.to_thread(_read_file))
+                for item in data:
+                    item["id"] *= 2
+                return dumps(data)
             
             result = asyncio.run(
                 process_json_streaming_async(temp_path, process_chunk_async, chunk_size=20)

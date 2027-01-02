@@ -2,7 +2,7 @@
 
 The general form of a jonq query is:
 ```bash
-select [distinct] <fields> [from <path>] [if|where <condition>] [group by <fields> [having <condition>]] [sort <field> [asc|desc]] [limit N]
+select [distinct] <fields> | select * except (<fields>) [from <path>] [if|where <condition>] [group by <fields> [having <condition>]] [sort|order by <field> [asc|desc], ...] [limit N] [offset M]
 ```
 
 jonq query syntax is for JSON extraction and reshaping. CLI behavior such as
@@ -16,6 +16,8 @@ Every jonq query must begin with select, followed by one or more fields to retri
 #### Select All Fields
 ```bash
 select *
+select * except (secret, metadata.internal)
+select * exclude (raw_body)
 ```
 
 #### Select Specific Fields
@@ -128,10 +130,12 @@ strings. `items[].price > items[].cap` compares each item's own price and cap.
 | `<` | Less than |
 | `>=` | Greater than or equal to |
 | `<=` | Less than or equal to |
-| `between` | Range check |
-| `contains` | Substring check |
-| `in` | Set membership |
-| `like` | Pattern matching |
+| `between` / `not between` | Range check |
+| `contains` / `not contains` | Substring check |
+| `in` / `not in` | Set membership |
+| `like` / `not like` | Case-sensitive wildcard pattern matching (`%`) |
+| `ilike` / `not ilike` | Case-insensitive wildcard pattern matching (`%`) |
+| `matches` / `~` / `not matches` | Regular expression matching |
 | `not` | Logical negation |
 
 ### Logical Operators
@@ -161,22 +165,15 @@ select * if not city = 'New York'
 ```
 
 ### LIKE Operator
-
-`like` matches the whole value and is case-sensitive. Use `%` for zero or more
-characters, including newlines. All other characters match literally.
-
+Pattern matching with `%` as wildcard:
 ```bash
-select * if name like 'Al'        # exactly "Al"
 select * if name like 'Al%'       # starts with "Al"
 select * if name like '%ice'      # ends with "ice"
 select * if name like '%li%'      # contains "li"
-select * if name like 'A%n'       # starts with "A" and ends with "n"
 select * if email like '%@gmail%' # contains "@gmail"
+select * if code like 'A%-%'      # starts with "A" and contains a later "-"
 ```
-
-Strings and numbers can match. Missing fields, nulls, booleans, arrays, and
-objects do not match. Use `tags[] like 'a%'` to select a row once if any tag
-starts with `a`.
+The pattern matches the whole value, so `like 'Al'` matches only `Al`. `%` stands for any characters, including none. Other characters, such as `.` and `(`, match themselves, and matching is case-sensitive. Strings and numbers can match. Null values never do.
 
 ### BETWEEN Operator
 ```bash
@@ -188,6 +185,19 @@ select name, age if age between 25 and 35
 select * if name contains 'li'
 ```
 
+### Functions and Expressions in IF / WHERE
+Scalar functions, unary negation, `coalesce`, and arithmetic expressions work inside `if` / `where` conditions with null- and type-safe evaluation (missing, `null`, non-numeric, and divide-by-zero operands evaluate to `null` rather than crashing):
+```bash
+select name where upper(trim(city)) = 'NEW YORK'
+select name where upper(city) in ('NY', 'LA')
+select name where length(tags) between 1 and 3
+select name where price * qty > 100
+select name where coalesce(retries, 0) >= 3
+select name where substr(created_at, 0, 10) = '2026-01-01'
+select name where type(age) = 'number'
+```
+Cross-row aggregate functions (`sum`, `avg`, `min`, `max`, `count`) are not allowed in `where`; use `length(...)` for per-row array length or `having` with `group by`.
+
 ### Nested Field Conditions
 ```bash
 select name if profile.age > 30
@@ -198,9 +208,10 @@ select name if profile.address.city = 'New York'
 ## Sorting and Limiting
 
 ### Sorting
-Use `sort` followed by a field name to sort results:
+Use `sort` (or `order by`) with one or more comma-separated fields:
 ```bash
 select name, age sort age
+select name, city, age order by city asc, age desc
 ```
 
 ### Sort Direction
@@ -210,11 +221,12 @@ select name, age sort age asc
 select name, age sort age desc
 ```
 
-### Limiting Results
-Use `limit` as a standalone clause:
+### Limiting and Paging Results
+Use `limit` and/or `offset` as standalone clauses:
 ```bash
 select name, age limit 5
-select * if age > 25 limit 10
+select name, age sort age desc limit 10 offset 20
+select * if age > 25 offset 5
 select city, count(*) as cnt group by city limit 3
 ```
 
@@ -292,7 +304,7 @@ select team, max(closed_at) as last_closed group by team
 ```
 
 ## String Functions
-jonq supports scalar string functions:
+jonq supports composable scalar string functions (which can be nested, such as `upper(trim(name))`):
 
 ### upper
 Convert to uppercase:
@@ -312,8 +324,17 @@ Get string length:
 select length(name) as name_len
 ```
 
+### split, join, replace, substr
+Shape strings and arrays into clean columns:
+```bash
+select name, join(tags, ', ') as tags
+select split(email, '@') as parts
+select replace(url, 'https://', '') as host_path
+select substr(created_at, 0, 10) as day
+```
+
 ## Math Functions
-jonq supports scalar math functions:
+jonq supports composable scalar math functions (which can wrap arithmetic or aggregates, such as `round(price * 1.1)` or `round(avg(age))`):
 
 ### round
 Round to nearest integer:
@@ -365,12 +386,13 @@ select name, case when status = 'active' then 'yes' else 'no' end as is_active
 
 `CASE` must be followed by one or more `WHEN ... THEN ...` pairs, an optional `ELSE`, and closed with `END`.
 
-## COALESCE
+## COALESCE / DEFAULT
 
-Return the first non-null value. A missing field counts as null, and `false` is preserved.
+Return the first non-null value. A missing field counts as null, and `false` is preserved. `default(x, fallback)` is a two-argument alias.
 
 ```bash
 select coalesce(nickname, name) as display_name
+select default(nickname, 'anonymous') as display_name
 select coalesce(a, b, c) as first_available
 ```
 

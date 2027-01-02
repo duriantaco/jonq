@@ -1,34 +1,20 @@
 from __future__ import annotations
-import json
 import re
 from typing import Optional
 from jonq.tokenizer import tokenize
-from jonq.ast import (
-    AndCondition,
-    BetweenCondition,
-    Condition,
-    Expression,
-    ExprType,
-    InCondition,
-    NotCondition,
-    OrCondition,
+from jonq.expr_parser import (
+    AGGREGATE_FUNCTIONS as _AGGREGATE_FUNCTIONS,
+    MULTI_ARG_FUNCTIONS as _MULTI_ARG_FUNCTIONS,
+    SCALAR_FUNCTIONS as _SCALAR_FUNCTIONS,
+    parse_predicate_ast,
 )
 from jonq.generator import generate_jq_condition
 from jonq.parser import (
-    _AGGREGATE_FUNCTIONS,
     _FIELD_TOKEN,
-    _MULTI_ARG_FUNCTIONS,
     _QUOTED_KEY,
-    _SCALAR_FUNCTIONS,
-    _expression_syntax,
-    _split_args,
-    contains_aggregate,
     decode_quoted_key,
-    parse_expression,
     parse_path,
 )
-
-_NUM_RE = re.compile(r"^[+-]?((\d+(\.\d*)?)|(\.\d+))([eE][+-]?\d+)?$")
 
 
 def tokenize_query(query: str) -> list[str]:
@@ -52,216 +38,12 @@ def is_balanced(tokens: list[str]) -> bool:
     return depth == 0
 
 
-def _normalize_quotes(s: str) -> str:
-    return _QUOTED_KEY.sub(
-        lambda match: json.dumps(decode_quoted_key(match.group()))
-        if match.group().startswith("'") else match.group(),
-        s,
-    )
-
-
-def _normalize_equals(s: str) -> str:
-    return re.sub(
-        _QUOTED_KEY.pattern + r"|(?<![!<>=\S])(?:=\s+=|=)(?!\S)",
-        lambda match: match.group() if match.group().startswith(('"', "'")) else "==",
-        s,
-    )
-
-
-def _logical_operator(syntax: str) -> Optional[re.Match]:
-    """Split on OR before AND, ignoring nested expressions and BETWEEN bounds."""
-    depth = 0
-    between = False
-    first_and = None
-    for match in re.finditer(r"[()]|(?<=\s)(?:or|and|between)(?=\s)", syntax, re.IGNORECASE):
-        token = match.group().lower()
-        if token == "(":
-            depth += 1
-        elif token == ")":
-            depth -= 1
-        elif depth == 0:
-            if token == "or":
-                return match
-            if token == "between":
-                # A field named "between" can also be a comparison operand.
-                if not between:
-                    field = re.sub(r"^(?:not\s+)+", "", syntax[:match.start()], flags=re.IGNORECASE)
-                    between = _FIELD_TOKEN.fullmatch(field.strip()) is not None
-            elif between:
-                between = False
-            elif first_and is None:
-                first_and = match
-    return first_and
-
-
-def _strip_outer_parens(s: str) -> str:
-    s = s.strip()
-    while s.startswith("(") and s.endswith(")"):
-        depth = 0
-        ok = True
-        for i, ch in enumerate(_expression_syntax(s)):
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and i != len(s) - 1:
-                    ok = False
-                    break
-        if ok:
-            s = s[1:-1].strip()
-        else:
-            break
-    return s
-
-
-def _find_top_level_comparison_span(s: str):
-    patterns = [
-        (" == ", "=="),
-        (" != ", "!="),
-        (" >= ", ">="),
-        (" <= ", "<="),
-        (" > ", ">"),
-        (" < ", "<"),
-    ]
-    depth = 0
-    for i, ch in enumerate(s):
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-        elif depth == 0 and ch == " ":
-            for pattern, op in patterns:
-                if s.startswith(pattern, i):
-                    return i, i + len(pattern), op
-    return -1, -1, ""
-
-
-def _expr_from_string(expr_str: str, *, field_position: bool = False) -> Expression:
-    expr_str = expr_str.strip()
-    if not expr_str:
-        raise ValueError("Expected value in condition")
-    if _QUOTED_KEY.fullmatch(expr_str):
-        return Expression(ExprType.FIELD if field_position else ExprType.LITERAL, expr_str)
-    if expr_str.lower() in {"true", "false", "null"}:
-        return Expression(ExprType.LITERAL, expr_str.lower())
-    if _NUM_RE.match(expr_str):
-        return Expression(ExprType.LITERAL, expr_str)
-    return Expression(ExprType.FIELD, expr_str)
-
-
 def parse_condition_string(cond_str: str, *, allow_alias_arithmetic: bool = False):
-    s = _normalize_equals(_normalize_quotes(cond_str.strip()))
-    s = _strip_outer_parens(s)
-
-    def parse_child(text: str):
-        return parse_condition_string(text, allow_alias_arithmetic=allow_alias_arithmetic)
-
-    def parse_operand(text: str, *, field_position: bool = False) -> Expression:
-        expr = _expr_from_string(text, field_position=field_position)
-        if expr.type == ExprType.FIELD:
-            if allow_alias_arithmetic and not _QUOTED_KEY.fullmatch(expr.value):
-                expr = parse_expression(expr.value)
-                if contains_aggregate(expr):
-                    raise ValueError("HAVING must refer to selected aggregate aliases")
-            elif not _FIELD_TOKEN.fullmatch(expr.value):
-                raise ValueError(f"Expected a field path or literal, got {expr.value!r}")
-        return expr
-
-    syntax = _expression_syntax(s)
-    operator = _logical_operator(syntax)
-    if operator:
-        condition = OrCondition if operator.group().lower() == "or" else AndCondition
-        return condition(
-            parse_child(s[:operator.start()]), parse_child(s[operator.end():])
-        )
-
-    if s.lower().startswith("not "):
-        return NotCondition(parse_child(s[4:]))
-
-    m = re.match(r"^(.+?)\s+is\s+not\s+null\s*$", s, flags=re.IGNORECASE)
-    if m:
-        field = m.group(1).strip()
-        return Condition(
-            Expression(ExprType.BINARY_CONDITION, "!=", [
-                parse_operand(field, field_position=True),
-                Expression(ExprType.LITERAL, "null"),
-            ])
-        )
-    m = re.match(r"^(.+?)\s+is\s+null\s*$", s, flags=re.IGNORECASE)
-    if m:
-        field = m.group(1).strip()
-        return Condition(
-            Expression(ExprType.BINARY_CONDITION, "==", [
-                parse_operand(field, field_position=True),
-                Expression(ExprType.LITERAL, "null"),
-            ])
-        )
-
-    m = re.match(r"^(.*?)\s+between\s+(.+?)\s+and\s+(.+?)\s*$", syntax, flags=re.IGNORECASE)
-    if m:
-        field, low, high = (s[m.start(i):m.end(i)] for i in (1, 2, 3))
-        parse_operand(field, field_position=True)
-        return BetweenCondition(field.strip(), low.strip(), high.strip())
-
-    m = re.match(r"^(.+?)\s+in\s*\((.*)\)\s*$", syntax, flags=re.IGNORECASE)
-    if m:
-        field = s[m.start(1):m.end(1)].strip()
-        parse_operand(field, field_position=True)
-        values = [_expr_from_string(v) for v in _split_args(s[m.start(2):m.end(2)])]
-        if not values or any(v.type != ExprType.LITERAL for v in values):
-            raise ValueError("IN expects a list of literal values")
-        return InCondition(field, [v.value for v in values])
-
-    m = re.search(r"\s+like\s+", syntax, flags=re.IGNORECASE)
-    if m:
-        field = s[:m.start()].strip()
-        pattern = s[m.end():].strip()
-        if (pattern.startswith('"') and pattern.endswith('"')) or (
-            pattern.startswith("'") and pattern.endswith("'")
-        ):
-            pattern = decode_quoted_key(pattern)
-        return Condition(
-            Expression(
-                ExprType.BINARY_CONDITION,
-                "like",
-                [
-                    parse_operand(field, field_position=True),
-                    Expression(
-                        ExprType.LITERAL, json.dumps(pattern, ensure_ascii=False)
-                    ),
-                ],
-            )
-        )
-
-    m = re.match(r"^(.*?)\s+contains\s+(.+)$", syntax, flags=re.IGNORECASE)
-    if m:
-        field, value = (s[m.start(i):m.end(i)] for i in (1, 2))
-        field_expr = parse_operand(field.strip(), field_position=True)
-        value = value.strip()
-        if (value.startswith('"') and value.endswith('"')) or (
-            value.startswith("'") and value.endswith("'")
-        ):
-            val_expr = Expression(ExprType.LITERAL, _normalize_quotes(value))
-        else:
-            val_expr = Expression(ExprType.LITERAL, f'"{value}"')
-        return Condition(
-            Expression(ExprType.BINARY_CONDITION, "contains", [field_expr, val_expr])
-        )
-
-    comparison = f" {s} "
-    i0, i1, op = _find_top_level_comparison_span(f" {syntax} ")
-    if i0 != -1:
-        left = comparison[:i0].strip()
-        right = comparison[i1:].strip()
-        return Condition(
-            Expression(
-                ExprType.BINARY_CONDITION,
-                op,
-                [parse_operand(left, field_position=True), parse_operand(right)],
-            )
-        )
-
-    return Condition(parse_operand(s))
+    return parse_predicate_ast(
+        cond_str,
+        allow_aggregates=False,
+        allow_alias_arithmetic=allow_alias_arithmetic,
+    )
 
 
 def parse_condition_for_from(tokens: list[str]) -> Optional[str]:
@@ -330,6 +112,22 @@ def _distinct_column_names(fields: list[tuple], derived_names: dict[int, str]) -
     return [field[:-1] + (name,) for field, name in zip(fields, names)]
 
 
+def _is_order_by(tokens: list[str], index: int) -> bool:
+    return (
+        index + 1 < len(tokens)
+        and tokens[index].lower() == "order"
+        and tokens[index + 1].lower() == "by"
+    )
+
+
+def _is_offset_clause(tokens: list[str], index: int) -> bool:
+    return (
+        index + 1 < len(tokens)
+        and tokens[index].lower() == "offset"
+        and tokens[index + 1].isdigit()
+    )
+
+
 def _join_quoted_path_tokens(tokens: list[str]) -> list[str]:
     merged: list[str] = []
     for token in tokens:
@@ -369,7 +167,12 @@ def parse_query_structure(tokens: list[str]) -> tuple:
     # Paths of fields named after their last key, by position in `fields`.
     derived_names: dict[int, str] = {}
     expecting_field = True
-    while i < len(tokens) and tokens[i].lower() not in _SELECT_CLAUSES:
+    while (
+        i < len(tokens)
+        and tokens[i].lower() not in _SELECT_CLAUSES
+        and not _is_order_by(tokens, i)
+        and not _is_offset_clause(tokens, i)
+    ):
         if tokens[i] == ",":
             if not expecting_field:
                 expecting_field = True
@@ -379,8 +182,36 @@ def parse_query_structure(tokens: list[str]) -> tuple:
             continue
         if expecting_field:
             if tokens[i] == "*":
-                fields.append(("field", "*", "*"))
                 i += 1
+                if (
+                    i + 1 < len(tokens)
+                    and tokens[i].lower() in {"except", "exclude"}
+                    and tokens[i + 1] == "("
+                ):
+                    i += 2
+                    excluded: list[str] = []
+                    expecting_excluded = True
+                    while i < len(tokens) and tokens[i] != ")":
+                        if tokens[i] == ",":
+                            if expecting_excluded:
+                                raise ValueError("Expected field name before comma in 'except'")
+                            expecting_excluded = True
+                            i += 1
+                            continue
+                        if not expecting_excluded:
+                            raise ValueError("Expected comma between excluded fields")
+                        ex_field, _ = _quoted_field(tokens[i])
+                        excluded.append(ex_field)
+                        expecting_excluded = False
+                        i += 1
+                    if i >= len(tokens) or tokens[i] != ")":
+                        raise ValueError("Unclosed '(' in 'except' clause")
+                    if not excluded or expecting_excluded:
+                        raise ValueError("Expected field name(s) inside 'except (...)'")
+                    i += 1
+                    fields.append(("except", tuple(excluded), "*"))
+                else:
+                    fields.append(("field", "*", "*"))
                 expecting_field = False
                 continue
             if tokens[i].lower() == "case":
@@ -435,8 +266,9 @@ def parse_query_structure(tokens: list[str]) -> tuple:
                             depth -= 1
                         if depth == 0 and (
                             token == ","
-                            or token.lower()
-                            in (_SELECT_CLAUSES | {"as"})
+                            or token.lower() in (_SELECT_CLAUSES | {"as"})
+                            or _is_order_by(tokens, i)
+                            or _is_offset_clause(tokens, i)
                         ):
                             break
                         expr_tokens.append(token)
@@ -509,8 +341,9 @@ def parse_query_structure(tokens: list[str]) -> tuple:
                         depth -= 1
                     elif depth == 0 and (
                         token in [",", "as"]
-                        or token.lower()
-                        in _SELECT_CLAUSES
+                        or token.lower() in _SELECT_CLAUSES
+                        or _is_order_by(tokens, i)
+                        or _is_offset_clause(tokens, i)
                     ):
                         break
                     field_tokens.append(token)
@@ -549,8 +382,11 @@ def parse_query_structure(tokens: list[str]) -> tuple:
     from_path = None
     if i < len(tokens) and tokens[i].lower() == "from":
         i += 1
-        if i < len(tokens) and tokens[i].lower() not in (
-            _FILTER_CLAUSES | {"sort", "group", "having", "limit"}
+        if (
+            i < len(tokens)
+            and tokens[i].lower() not in (_FILTER_CLAUSES | {"sort", "group", "having", "limit"})
+            and not _is_order_by(tokens, i)
+            and not _is_offset_clause(tokens, i)
         ):
             from_path = tokens[i]
             i += 1
@@ -560,12 +396,12 @@ def parse_query_structure(tokens: list[str]) -> tuple:
     if i < len(tokens) and tokens[i].lower() in _FILTER_CLAUSES:
         i += 1
         condition_tokens = []
-        while i < len(tokens) and tokens[i].lower() not in [
-            "sort",
-            "group",
-            "having",
-            "limit",
-        ]:
+        while (
+            i < len(tokens)
+            and tokens[i].lower() not in ["sort", "group", "having", "limit"]
+            and not _is_order_by(tokens, i)
+            and not _is_offset_clause(tokens, i)
+        ):
             condition_tokens.append(tokens[i])
             i += 1
         if not condition_tokens:
@@ -578,12 +414,12 @@ def parse_query_structure(tokens: list[str]) -> tuple:
             i += 1
             group_by_fields = []
             expecting_field = True
-            while i < len(tokens) and tokens[i].lower() not in [
-                "sort",
-                "having",
-                "from",
-                "limit",
-            ]:
+            while (
+                i < len(tokens)
+                and tokens[i].lower() not in ["sort", "having", "from", "limit"]
+                and not _is_order_by(tokens, i)
+                and not _is_offset_clause(tokens, i)
+            ):
                 if tokens[i] == ",":
                     if expecting_field:
                         raise ValueError("Expected field before comma in 'group by'")
@@ -608,7 +444,12 @@ def parse_query_structure(tokens: list[str]) -> tuple:
             raise ValueError("HAVING clause can only be used with GROUP BY")
         i += 1
         having_tokens = []
-        while i < len(tokens) and tokens[i].lower() not in ["sort", "from", "limit"]:
+        while (
+            i < len(tokens)
+            and tokens[i].lower() not in ["sort", "from", "limit"]
+            and not _is_order_by(tokens, i)
+            and not _is_offset_clause(tokens, i)
+        ):
             having_tokens.append(tokens[i])
             i += 1
         if not having_tokens:
@@ -616,7 +457,12 @@ def parse_query_structure(tokens: list[str]) -> tuple:
         having = " ".join(having_tokens)
     if i < len(tokens) and tokens[i].lower() == "from":
         i += 1
-        if i < len(tokens) and tokens[i].lower() not in ["sort", "limit"]:
+        if (
+            i < len(tokens)
+            and tokens[i].lower() not in ["sort", "limit"]
+            and not _is_order_by(tokens, i)
+            and not _is_offset_clause(tokens, i)
+        ):
             from_path = tokens[i]
             i += 1
         else:
@@ -624,26 +470,45 @@ def parse_query_structure(tokens: list[str]) -> tuple:
     order_by = None
     sort_direction = "asc"
     limit = None
-    if i < len(tokens) and tokens[i].lower() == "sort":
-        i += 1
-        if i == len(tokens) or tokens[i].lower() in _SELECT_CLAUSES:
-            raise ValueError("Expected field after 'sort'")
-        if i < len(tokens):
-            order_by = tokens[i]
+    offset = None
+    if i < len(tokens) and (tokens[i].lower() == "sort" or _is_order_by(tokens, i)):
+        sort_keyword = "order by" if _is_order_by(tokens, i) else "sort"
+        i += 2 if sort_keyword == "order by" else 1
+        sort_specs: list[tuple[str, str]] = []
+        while True:
+            if (
+                i == len(tokens)
+                or tokens[i].lower() in _SELECT_CLAUSES
+                or _is_offset_clause(tokens, i)
+                or tokens[i] == ","
+            ):
+                raise ValueError(f"Expected field after '{sort_keyword}'")
+            field_token, _ = _quoted_field(tokens[i])
             i += 1
+            direction = "asc"
             if i < len(tokens) and tokens[i].lower() in ["desc", "asc"]:
-                sort_direction = tokens[i].lower()
+                direction = tokens[i].lower()
                 i += 1
-            if i < len(tokens) and tokens[i].isdigit():
-                limit = tokens[i]
+            sort_specs.append((field_token, direction))
+            if i < len(tokens) and tokens[i] == ",":
                 i += 1
-            if i < len(tokens) and tokens[i].lower() == "from":
+                continue
+            break
+        if len(sort_specs) == 1:
+            order_by, sort_direction = sort_specs[0]
+        else:
+            order_by = tuple(sort_specs)
+            sort_direction = sort_specs[0][1]
+        if i < len(tokens) and tokens[i].isdigit():
+            limit = tokens[i]
+            i += 1
+        if i < len(tokens) and tokens[i].lower() == "from":
+            i += 1
+            if i < len(tokens):
+                from_path = tokens[i]
                 i += 1
-                if i < len(tokens):
-                    from_path = tokens[i]
-                    i += 1
-                else:
-                    raise ValueError("Expected path after 'from'")
+            else:
+                raise ValueError("Expected path after 'from'")
     if from_path is None and i < len(tokens) and tokens[i].lower() == "from":
         i += 1
         if i < len(tokens):
@@ -651,14 +516,24 @@ def parse_query_structure(tokens: list[str]) -> tuple:
             i += 1
         else:
             raise ValueError("Expected path after 'from'")
-    # Standalone LIMIT
-    if i < len(tokens) and tokens[i].lower() == "limit":
+    # Standalone LIMIT and/or OFFSET (either order)
+    while i < len(tokens) and tokens[i].lower() in {"limit", "offset"}:
+        clause = tokens[i].lower()
         i += 1
         if i < len(tokens) and tokens[i].isdigit():
-            limit = tokens[i]
+            if clause == "limit":
+                limit = tokens[i]
+            else:
+                offset = tokens[i]
             i += 1
         else:
-            raise ValueError("Expected number after 'limit'")
+            raise ValueError(f"Expected number after '{clause}'")
+    if offset is not None:
+        start = int(offset)
+        if limit is not None:
+            limit = f"{start}:{start + int(limit)}"
+        else:
+            limit = f"{start}:"
     if i < len(tokens):
         raise ValueError(f"Unexpected token {tokens[i]!r} at position {i}")
     return (

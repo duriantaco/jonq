@@ -97,7 +97,7 @@ class TestParseQueryEdgeCases:
 
     def test_select_star_limit(self):
         tokens = tokenize_query("select * limit 5")
-        fields, cond, group_by, having, order_by, sort_dir, limit, from_path, distinct = parse_query(tokens)
+        fields, _, _, _, _, _, limit, _, _ = parse_query(tokens)
         assert fields == [("field", "*", "*")]
         assert limit == "5"
 
@@ -114,7 +114,7 @@ class TestParseQueryEdgeCases:
 
     def test_sort_desc(self):
         tokens = tokenize_query("select name sort name desc")
-        _, _, _, _, order_by, sort_dir, *_ = parse_query(tokens)
+        _, _, _, _, _, sort_dir, *_ = parse_query(tokens)
         assert sort_dir == "desc"
 
     def test_group_by_multiple(self):

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 from jonq.ast import (
     AndCondition,
@@ -8,34 +7,22 @@ from jonq.ast import (
     Condition,
     Expression,
     ExprType,
+    InCondition,
+    NotCondition,
     OrCondition,
     Path,
     PathElement,
     PathType,
 )
-from jonq.utils import _split_top_level
+from jonq.expr_parser import (
+    _QUOTED_KEY,
+    decode_quoted_key,
+    parse_expression_ast,
+    parse_predicate_ast,
+)
 
-
-_QUOTED_KEY = re.compile(r'"(?:[^"\\]|\\.)*"' r"|'(?:[^'\\]|\\.)*'")
 _FIELD_TOKEN = re.compile(rf"(?:{_QUOTED_KEY.pattern}|[\w.\[\]-])+")
-_SCALAR_FUNCTIONS = {
-    "upper", "lower", "length", "round", "abs", "ceil", "floor",
-    "int", "float", "str", "string", "to_number", "to_string",
-    "keys", "values", "type", "trim", "reverse", "sort", "unique",
-    "flatten", "not_null", "to_entries", "from_entries",
-    "todate", "fromdate", "date", "timestamp",
-    "ltrim", "rtrim", "tojson", "fromjson",
-}
-_MULTI_ARG_FUNCTIONS = {"coalesce", "if_null"}
-_AGGREGATE_FUNCTIONS = {"count", "sum", "avg", "min", "max"}
-
 _PATH_PARTS = re.compile(_QUOTED_KEY.pattern + r"|\.")
-
-
-def decode_quoted_key(value: str) -> str:
-    if value.startswith('"'):
-        return json.loads(value)
-    return re.sub(r"\\(['\\])", r"\1", value[1:-1])
 
 
 def parse_path(path_str: str | Path) -> Path:
@@ -198,108 +185,8 @@ def _find_keyword(s: str, keyword: str) -> int:
     return match.start() if match else -1
 
 
-def _strip_outer_expr_parens(expr_str: str) -> str:
-    expr_str = expr_str.strip()
-    while expr_str.startswith("(") and expr_str.endswith(")"):
-        depth = 0
-        wraps = True
-        for i, ch in enumerate(_expression_syntax(expr_str)):
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and i != len(expr_str) - 1:
-                    wraps = False
-                    break
-        if not wraps:
-            break
-        expr_str = expr_str[1:-1].strip()
-    return expr_str
-
-
-def _find_top_level_operator(syntax: str, operators: list[str]):
-    depth = 0
-    for i in range(len(syntax) - 1, -1, -1):
-        ch = syntax[i]
-        if ch == ")":
-            depth += 1
-        elif ch == "(":
-            depth -= 1
-        elif depth == 0:
-            if "||" in operators and syntax.startswith("||", i):
-                return i, "||"
-            if ch in operators and syntax[i - 1:i + 2] == f" {ch} ":
-                return i, ch
-    return None, None
-
-
 def parse_expression(expr_str: str) -> Expression:
-    expr_str = _strip_outer_expr_parens(expr_str)
-    if not expr_str:
-        raise ValueError("Expected an expression")
-
-    if expr_str.lower().startswith("case "):
-        return _parse_case_expression(expr_str)
-
-    syntax = _expression_syntax(expr_str)
-    for operators in (["||", "+", "-"], ["*", "/", "%"]):
-        op_index, op = _find_top_level_operator(syntax, operators)
-        if op_index is not None:
-            left = expr_str[:op_index].rstrip()
-            right = expr_str[op_index + len(op):].lstrip()
-            return Expression(
-                ExprType.OPERATION,
-                "+" if op == "||" else op,
-                [parse_expression(left), parse_expression(right)],
-            )
-
-    call = re.fullmatch(r"(\w+)\s*\((.*)\)", expr_str, re.DOTALL)
-    if call:
-        func = call.group(1).lower()
-        args = _split_args(call.group(2).strip())
-        if not args or any(not item for item in args):
-            raise ValueError(f"{func} requires nonempty arguments")
-        if func in _MULTI_ARG_FUNCTIONS:
-            if func == "if_null" and len(args) != 2:
-                raise ValueError("if_null requires two arguments")
-            return Expression(ExprType.FUNCTION, func, [
-                parse_expression(a) for a in args
-            ])
-        if len(args) != 1:
-            raise ValueError(f"{func} requires one argument")
-        arg = args[0]
-        if func in _AGGREGATE_FUNCTIONS:
-            # Validate the operand but keep its spelling for aggregate path resolution.
-            if func != "count" or arg != "*":
-                parse_expression(arg)
-            return Expression(ExprType.AGGREGATION, func, [arg])
-        if func in _SCALAR_FUNCTIONS:
-            operand = parse_expression(arg)
-            if operand.type == ExprType.LITERAL:
-                # Scalar functions also accept quoted field names and numeric keys.
-                operand = Expression(ExprType.FIELD, arg)
-            return Expression(ExprType.FUNCTION, func, [operand])
-        raise ValueError(f"Unknown function '{func}'")
-
-    _NUM_RE = re.compile(
-        r"""
-        ^[+-]?(
-            (\d+(\.\d*)?)|(\.\d+)
-        )([eE][+-]?\d+)?$
-    """,
-        re.VERBOSE,
-    )
-
-    if expr_str.lower() in {"true", "false", "null"}:
-        return Expression(ExprType.LITERAL, expr_str.lower())
-    if _NUM_RE.match(expr_str) or _QUOTED_KEY.fullmatch(expr_str):
-        if expr_str.startswith("'"):
-            expr_str = json.dumps(decode_quoted_key(expr_str))
-        return Expression(ExprType.LITERAL, expr_str)
-
-    if expr_str == "-" or not _FIELD_TOKEN.fullmatch(expr_str):
-        raise ValueError(f"Invalid expression {expr_str!r}")
-    return Expression(ExprType.FIELD, expr_str)
+    return parse_expression_ast(expr_str)
 
 
 def aggregate_operand(arg: str) -> Expression:
@@ -309,96 +196,51 @@ def aggregate_operand(arg: str) -> Expression:
     return parse_expression(arg)
 
 
+def _predicate_has_aggregate(pred) -> bool:
+    if isinstance(pred, (AndCondition, OrCondition)):
+        return _predicate_has_aggregate(pred.left) or _predicate_has_aggregate(pred.right)
+    if isinstance(pred, NotCondition):
+        return _predicate_has_aggregate(pred.condition)
+    if isinstance(pred, (BetweenCondition, InCondition)):
+        if isinstance(pred.field, Expression) and contains_aggregate(pred.field):
+            return True
+        if isinstance(pred, BetweenCondition):
+            return any(
+                isinstance(b, Expression) and contains_aggregate(b)
+                for b in (pred.low, pred.high)
+            )
+        return False
+    if isinstance(pred, Condition):
+        return contains_aggregate(pred.expr)
+    return False
+
+
 def contains_aggregate(expr: Expression) -> bool:
     if expr.type == ExprType.AGGREGATION:
         return True
     if expr.type == ExprType.CASE:
-        values = [value for _, value in expr.args or ()]
+        for cond, value in expr.args or ():
+            if isinstance(cond, (Condition, AndCondition, OrCondition, NotCondition, BetweenCondition, InCondition)):
+                if _predicate_has_aggregate(cond):
+                    return True
+            val_expr = value if isinstance(value, Expression) else parse_expression(value)
+            if contains_aggregate(val_expr):
+                return True
         if expr.value is not None:
-            values.append(expr.value)
-        return any(contains_aggregate(parse_expression(value)) for value in values)
+            else_expr = expr.value if isinstance(expr.value, Expression) else parse_expression(expr.value)
+            if contains_aggregate(else_expr):
+                return True
+        return False
     return any(
         contains_aggregate(arg) for arg in expr.args or () if isinstance(arg, Expression)
     )
 
 
 def parse_condition(cond_str):
-    left, right = _split_top_level(cond_str, " or ")
-    if left is not None:
-        return OrCondition(parse_condition(left), parse_condition(right))
-
-    left, right = _split_top_level(cond_str, " and ")
-    if left is not None:
-        return AndCondition(parse_condition(left), parse_condition(right))
-
-    between_match = re.match(
-        r"(.*?)\s+between\s+(\S+)\s+and\s+(\S+)", cond_str, re.IGNORECASE
-    )
-    if between_match:
-        field, low, high = between_match.groups()
-        return BetweenCondition(field.strip(), low.strip(), high.strip())
-
-    for op in ["==", "!=", ">=", "<=", ">", "<"]:
-        if f" {op} " in cond_str:
-            left, right = cond_str.split(f" {op} ", 1)
-            left_expr = parse_expression(left)
-            right_expr = parse_expression(right)
-            return Condition(
-                Expression(ExprType.BINARY_CONDITION, op, [left_expr, right_expr])
-            )
-
-    contains_match = re.match(r"(.*?)\s+contains\s+(\S+.*)", cond_str, re.IGNORECASE)
-    if contains_match:
-        field, value = contains_match.groups()
-        field_expr = parse_expression(field.strip())
-        value = value.strip()
-        if (value.startswith("'") and value.endswith("'")) or (
-            value.startswith('"') and value.endswith('"')
-        ):
-            value_expr = Expression(ExprType.LITERAL, value)
-        else:
-            value_expr = Expression(ExprType.LITERAL, f'"{value}"')
-        return Condition(
-            Expression(ExprType.BINARY_CONDITION, "contains", [field_expr, value_expr])
-        )
-
-    return Condition(parse_expression(cond_str))
+    return parse_predicate_ast(cond_str, allow_aggregates=False)
 
 
 def parse_condition_tokens(tokens):
     if not tokens:
         return None
-
-    condition_str = " ".join(tokens)
-    condition_str = re.sub(r"'([^']*)'", r'"\1"', condition_str)
-    condition_str = condition_str.replace(" = = ", " == ").replace("==", " == ")
-    condition_str = condition_str.replace(" = ", " == ")
-
-    if "between" in condition_str.lower():
-        between_parts = re.split(r"\s+between\s+", condition_str, flags=re.IGNORECASE)
-        if len(between_parts) == 2 and " and " in between_parts[1]:
-            field = between_parts[0].strip()
-            range_parts = between_parts[1].split(" and ", 1)
-            if len(range_parts) == 2:
-                low, high = range_parts[0].strip(), range_parts[1].strip()
-                return BetweenCondition(field, low, high)
-
-    if "contains" in condition_str.lower():
-        contains_parts = re.split(r"\s+contains\s+", condition_str, flags=re.IGNORECASE)
-        if len(contains_parts) == 2:
-            field = contains_parts[0].strip()
-            value = contains_parts[1].strip()
-            field_expr = parse_expression(field)
-            value_expr = Expression(
-                ExprType.LITERAL,
-                value
-                if value.startswith('"') or value.startswith("'")
-                else f'"{value}"',
-            )
-            return Condition(
-                Expression(
-                    ExprType.BINARY_CONDITION, "contains", [field_expr, value_expr]
-                )
-            )
-
-    return parse_condition(condition_str)
+    return parse_predicate_ast(" ".join(tokens), allow_aggregates=False)

@@ -1,9 +1,24 @@
 Cookbook
 ========
 
-These recipes focus on the workflows jonq is meant to make fast: inspect unknown JSON, find the fields you need, and turn the result into a useful terminal-friendly shape.
+These recipes focus on the workflows jonq is built to own: inspect unknown JSON, extract and reshape nested rows with readable jq queries, profile field coverage, diff breaking drift, and enforce payload contracts in CI.
 
-jonq is still a jq-powered exploration and extraction tool. If the task becomes joins, window functions, repeated analytical queries, or long-running pipelines with connectors, use a database or ETL system instead.
+jonq is a local JSON & CI workbench powered by jq — not a database, ETL system, or network client. If the task becomes joins, window functions, Parquet analytics, or formal JSON Schema Draft 2020-12 spec validation with ``$ref``/``oneOf``, use a tool built for that job. See :doc:`comparison` for where jonq stands against neighboring tools.
+
+Find a Needle in Deeply Nested JSON
+-----------------------------------
+
+When a large API response or config dump buries a value several levels deep,
+search for it directly with ``find`` instead of guessing paths:
+
+.. code-block:: bash
+
+   jonq find response.json "timeout"
+   jonq find response.json --key email
+   cat response.json | jonq find "50[0-9]" --regex
+
+``find`` prints every matching path and value along with copy-pasteable
+``jonq`` queries using the right ``from`` clause.
 
 Inspect Unknown JSON First
 --------------------------
@@ -142,6 +157,34 @@ If you mistype a field, jonq validates the query against the payload and prints 
    Try: jonq users.json "select name"
 
 This is most useful while exploring unfamiliar payloads where field names are long, nested, or easy to mistype.
+
+Gate API Payload Drift in CI
+----------------------------
+
+Turn a golden API response into a repeatable CI contract without hand-writing
+boilerplate schemas. Start by profiling the nested ``users`` array, then
+bootstrap a starter ``jonq.yaml`` contract:
+
+.. code-block:: bash
+
+   jonq profile response.json --from users
+   jonq check --init response.json --from users > jonq.yaml
+
+Tighten the generated contract in ``jonq.yaml`` with forbidden fields, enums,
+patterns, numeric ranges, or unique keys, then run it in CI:
+
+.. code-block:: bash
+
+   jonq check --all
+   jonq diff baseline.json current.json --from users --ignore request_id --fail-on breaking
+
+``--fail-on breaking`` exits with status 1 on removed fields, type changes, or
+fields that became optional or nullable, while letting additive fields pass.
+Need a JSON Schema file for another tool? Export one from the same profile:
+
+.. code-block:: bash
+
+   jonq profile response.json --from users --format json-schema > users.schema.json
 
 Know When to Drop to jq
 -----------------------

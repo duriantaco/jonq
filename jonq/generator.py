@@ -74,10 +74,19 @@ def _array_references(expr: Expression, scope: Path | None) -> int:
         return int(_path_iterates(parse_path(path)))
     if expr.type == ExprType.CASE:
         branches = [value for _, value in expr.args or ()]
-        if expr.value:
+        if expr.value is not None:
             branches.append(expr.value)
         # CASE evaluates only one branch for a row. Its predicates emit one boolean.
-        return max((_array_references(parse_expression(value), scope) for value in branches), default=0)
+        return max(
+            (
+                _array_references(
+                    value if isinstance(value, Expression) else parse_expression(value),
+                    scope,
+                )
+                for value in branches
+            ),
+            default=0,
+        )
     return sum(_array_references(arg, scope) for arg in expr.args or () if isinstance(arg, Expression))
 
 
@@ -194,10 +203,15 @@ def generate_jq_expression(
     *,
     aggregate_scope: Path | None = None,
     row_operand: bool = False,
+    in_condition: bool = False,
 ) -> str:
     def render(child: Expression) -> str:
         return generate_jq_expression(
-            child, context, aggregate_scope=aggregate_scope, row_operand=row_operand
+            child,
+            context,
+            aggregate_scope=aggregate_scope,
+            row_operand=row_operand,
+            in_condition=in_condition,
         )
 
     if expr.type == ExprType.FIELD:
@@ -210,10 +224,34 @@ def generate_jq_expression(
         return _aggregate(expr.value, expr.args[0], context, aggregate_scope)
     elif expr.type == ExprType.LITERAL:
         return str(expr.value)
+    elif expr.type == ExprType.UNARY:
+        operand = render(expr.args[0])
+        if in_condition or row_operand:
+            return f'({operand} | if type == "number" then (-.) else null end)'
+        return f"(-({operand}))"
     elif expr.type == ExprType.OPERATION:
         op = expr.value
         left = render(expr.args[0])
         right = render(expr.args[1])
+        if in_condition:
+            if op == "+":
+                return (
+                    f"(({left}) as $left | ({right}) as $right | "
+                    'if ($left | type) == "number" and ($right | type) == "number" then ($left + $right) '
+                    'elif ($left | type) == "string" and ($right | type) == "string" then ($left + $right) '
+                    "else null end)"
+                )
+            if op in {"/", "%"}:
+                return (
+                    f"(({left}) as $left | ({right}) as $right | "
+                    'if ($left | type) == "number" and ($right | type) == "number" and $right != 0 '
+                    f"then ($left {op} $right) else null end)"
+                )
+            return (
+                f"(({left}) as $left | ({right}) as $right | "
+                'if ($left | type) == "number" and ($right | type) == "number" '
+                f"then ($left {op} $right) else null end)"
+            )
         # With a constant operand only the other side needs a null check.
         if expr.args[1].type == ExprType.LITERAL and right != "null":
             return f"({left} | if . == null then null else . {op} {right} end)"
@@ -225,17 +263,23 @@ def generate_jq_expression(
         )
     elif expr.type == ExprType.BINARY_CONDITION:
         op = expr.value
-        left = generate_jq_expression(expr.args[0], context)
-        right = generate_jq_expression(expr.args[1], context)
+        left = generate_jq_expression(expr.args[0], context, in_condition=True)
+        right = generate_jq_expression(expr.args[1], context, in_condition=True)
 
         if op == "contains":
             return f"(({left} != null) and (({left} | tostring) | contains({right})))"
-        elif op == "like":
-            predicate = _like_test(json.loads(right))
+        elif op in {"like", "ilike"}:
+            predicate = _like_test(json.loads(right), case_insensitive=(op == "ilike"))
             # An array path can yield several values, but the row matches only once.
             return (
                 f'any({left}; (type == "string" or type == "number") '
                 f"and (tostring | {predicate}))"
+            )
+        elif op == "matches":
+            pattern = json.loads(right)
+            return (
+                f'any({left}; (type == "string" or type == "number") '
+                f"and (tostring | test({json.dumps(str(pattern), ensure_ascii=False)})))"
             )
         else:
             if op in {"<", "<=", ">", ">="}:
@@ -256,16 +300,50 @@ def generate_jq_expression(
 
     elif expr.type == ExprType.FUNCTION:
         func = expr.value
-        if func in {"coalesce", "if_null"} and expr.args:
+        if func in {"coalesce", "if_null", "default"} and expr.args:
             parts = [render(arg) for arg in expr.args]
             return f"(first((({', '.join(parts)}) | select(. != null)), null))"
+        if func == "join" and expr.args and len(expr.args) == 2:
+            arr_jq = render(expr.args[0])
+            sep_jq = render(expr.args[1])
+            return (
+                f'({arr_jq} | if type == "array" then (map(tostring) | join({sep_jq})) else null end)'
+            )
+        if func == "split" and expr.args and len(expr.args) == 2:
+            str_jq = render(expr.args[0])
+            sep_jq = render(expr.args[1])
+            return f'({str_jq} | if type == "string" then split({sep_jq}) else null end)'
+        if func == "replace" and expr.args and len(expr.args) == 3:
+            str_jq = render(expr.args[0])
+            old_jq = render(expr.args[1])
+            new_jq = render(expr.args[2])
+            return (
+                f'({str_jq} | if type == "string" then '
+                f'(if ({old_jq}) == "" then . else (split({old_jq}) | join({new_jq})) end) '
+                "else null end)"
+            )
+        if func == "substr" and expr.args and len(expr.args) in (2, 3):
+            str_jq = render(expr.args[0])
+            start_jq = render(expr.args[1])
+            if len(expr.args) == 2:
+                slice_expr = f".[{start_jq}:]"
+            else:
+                len_jq = render(expr.args[2])
+                slice_expr = f".[{start_jq}:(({start_jq}) + ({len_jq}))]"
+            return f'({str_jq} | if type == "string" or type == "array" then {slice_expr} else null end)'
         arg = render(expr.args[0]) if expr.args else "."
         jq_func = _FUNC_MAP.get(func, func)
         _NULL_SENSITIVE = {"todate", "fromdate", "date", "timestamp", "tonumber", "tonumber | floor"}
-        if row_operand or func in {"round", "abs", "ceil", "floor"}:
+        if in_condition:
+            if func == "type":
+                return f"({arg} | type)"
+            return f"({arg} | if . != null then (try ({jq_func}) catch null) else null end)"
+        if row_operand or func in {"round", "abs", "ceil", "floor"} or (
+            context in {"aggregate", "group"} and contains_aggregate(expr)
+        ):
             return f"({arg} | if . == null then null else ({jq_func}) end)"
         if jq_func in _NULL_SENSITIVE:
-            return f"(if {arg} != null then ({arg} | {jq_func}) else null end)"
+            return f"({arg} | if . != null then ({jq_func}) else null end)"
         return f"({arg} | {jq_func})"
 
     elif expr.type == ExprType.CASE:
@@ -273,20 +351,29 @@ def generate_jq_expression(
         whens = expr.args or []
         else_val = expr.value
         parts = []
-        for i, (cond_str, val_str) in enumerate(whens):
-            cond_ast = parse_condition_string(cond_str)
+        for i, (cond_item, val_item) in enumerate(whens):
+            cond_ast = (
+                cond_item
+                if isinstance(
+                    cond_item,
+                    (Condition, AndCondition, OrCondition, NotCondition, BetweenCondition, InCondition),
+                )
+                else parse_condition_string(cond_item)
+            )
             if aggregate_scope:
                 cond_ast = _rebase_predicate_paths(
                     cond_ast, lambda path: _strip_array_context(path, aggregate_scope)
                 )
             cond_jq = generate_jq_condition(cond_ast, context)
-            val_jq = render(parse_expression(val_str))
+            val_expr = val_item if isinstance(val_item, Expression) else parse_expression(val_item)
+            val_jq = render(val_expr)
             if i == 0:
                 parts.append(f"if {cond_jq} then {val_jq}")
             else:
                 parts.append(f"elif {cond_jq} then {val_jq}")
-        if else_val:
-            else_jq = render(parse_expression(else_val))
+        if else_val is not None:
+            else_expr = else_val if isinstance(else_val, Expression) else parse_expression(else_val)
+            else_jq = render(else_expr)
             parts.append(f"else {else_jq}")
         else:
             parts.append("else null")
@@ -296,14 +383,18 @@ def generate_jq_expression(
     return str(expr.value)
 
 
-def _like_test(pattern: str) -> str:
-    """Build the jq test for a LIKE pattern, where only `%` is special."""
+def _like_test(pattern: str, *, case_insensitive: bool = False) -> str:
+    """Build the jq test for a LIKE/ILIKE pattern, where only `%` is special."""
 
     def literal(text: str) -> str:
         return json.dumps(text, ensure_ascii=False)
 
     def regex(text: str) -> str:
         return re.sub(r"([\\^$.|?*+()\[\]{}])", r"\\\1", text)
+
+    if case_insensitive:
+        anchored = r"\A" + r"[\s\S]*".join(regex(part) for part in pattern.split("%")) + r"\z"
+        return f'test({literal(anchored)}; "i")'
 
     if "%" not in pattern:
         return f". == {literal(pattern)}"
@@ -346,6 +437,11 @@ def generate_jq_condition(
         inner = generate_jq_condition(cond.condition, context)
         return f"({inner} | not)"
     elif isinstance(cond, InCondition):
+        if isinstance(cond.field, Expression):
+            target_jq = generate_jq_expression(cond.field, context, in_condition=True)
+            if _iterates_array(cond.field):
+                return f"any({target_jq}; {' or '.join(f'. == {v}' for v in cond.values)})"
+            return f"(({target_jq}) as $val | {' or '.join(f'$val == {v}' for v in cond.values)})"
         path = parse_path(cond.field)
         path_jq = generate_jq_path(path, context)
         if _path_iterates(path):
@@ -353,11 +449,37 @@ def generate_jq_condition(
         clauses = " or ".join(f"{path_jq} == {v}" for v in cond.values)
         return f"({clauses})"
     elif isinstance(cond, BetweenCondition):
+        low_jq = (
+            generate_jq_expression(cond.low, context, in_condition=True)
+            if isinstance(cond.low, Expression)
+            else str(cond.low)
+        )
+        high_jq = (
+            generate_jq_expression(cond.high, context, in_condition=True)
+            if isinstance(cond.high, Expression)
+            else str(cond.high)
+        )
+        numeric_bounds = (
+            not isinstance(cond.low, Expression)
+            and not isinstance(cond.high, Expression)
+            and _is_numeric_literal(Expression(ExprType.LITERAL, cond.low))
+            and _is_numeric_literal(Expression(ExprType.LITERAL, cond.high))
+        )
+        type_guard = 'type == "number"' if numeric_bounds else ". != null"
+        if isinstance(cond.field, Expression):
+            target_jq = generate_jq_expression(cond.field, context, in_condition=True)
+            if _iterates_array(cond.field):
+                return f"any({target_jq}; {type_guard} and . >= ({low_jq}) and . <= ({high_jq}))"
+            return (
+                f"(({target_jq}) as $val | ({low_jq}) as $lo | ({high_jq}) as $hi | "
+                f"($val | {type_guard}) and $lo != null and $hi != null and $val >= $lo and $val <= $hi)"
+            )
         path = parse_path(cond.field)
         path_jq = generate_jq_path(path, context)
         if _path_iterates(path):
-            return f"any({path_jq}; . != null and . >= {cond.low} and . <= {cond.high})"
-        return f"({path_jq} != null and {path_jq} >= {cond.low} and {path_jq} <= {cond.high})"
+            return f"any({path_jq}; {type_guard} and . >= {low_jq} and . <= {high_jq})"
+        guard = f'({path_jq} | type) == "number"' if numeric_bounds else f"{path_jq} != null"
+        return f"({guard} and {path_jq} >= {low_jq} and {path_jq} <= {high_jq})"
     elif isinstance(cond, Condition):
         return _leaf_condition(cond.expr, context)
 
@@ -371,6 +493,16 @@ def _path_iterates(path: Path) -> bool:
 def _iterates_array(expr: Expression) -> bool:
     if expr.type == ExprType.FIELD:
         return _path_iterates(parse_path(expr.value))
+    if expr.type == ExprType.CASE:
+        for _, val in expr.args or ():
+            v_expr = val if isinstance(val, Expression) else parse_expression(val)
+            if _iterates_array(v_expr):
+                return True
+        if expr.value is not None:
+            e_expr = expr.value if isinstance(expr.value, Expression) else parse_expression(expr.value)
+            if _iterates_array(e_expr):
+                return True
+        return False
     return any(_iterates_array(arg) for arg in expr.args or () if isinstance(arg, Expression))
 
 
@@ -380,8 +512,11 @@ def _leaf_condition(expr: Expression, context: str) -> str:
     Without this, each matching element yields its own true and the row is
     selected once per match.
     """
-    if expr.value == "like" or not _iterates_array(expr):
-        return generate_jq_expression(expr, context)
+    if (
+        expr.type == ExprType.BINARY_CONDITION
+        and expr.value in {"like", "ilike", "matches"}
+    ) or not _iterates_array(expr):
+        return generate_jq_expression(expr, context, in_condition=True)
     if expr.type == ExprType.BINARY_CONDITION:
         if all(arg.type == ExprType.FIELD for arg in expr.args):
             left, right = (parse_path(arg.value) for arg in expr.args)
@@ -408,9 +543,9 @@ def _leaf_condition(expr: Expression, context: str) -> str:
             if operand.type == ExprType.FIELD and other.type == ExprType.LITERAL:
                 args = list(expr.args)
                 args[side] = Expression(ExprType.FIELD, Path([]))
-                element = generate_jq_expression(replace(expr, args=args), context)
-                return f"any({generate_jq_expression(operand, context)}; {element})"
-    return f"any({generate_jq_expression(expr, context)}; .)"
+                element = generate_jq_expression(replace(expr, args=args), context, in_condition=True)
+                return f"any({generate_jq_expression(operand, context, in_condition=True)}; {element})"
+    return f"any({generate_jq_expression(expr, context, in_condition=True)}; .)"
 
 
 def split_base_array(path: str) -> tuple[Optional[str], str]:
@@ -557,9 +692,11 @@ def _row_paths(expr: Expression):
         yield expr.value
     elif expr.type == ExprType.CASE:
         for _, result in expr.args or ():
-            yield from _row_paths(parse_expression(result))
-        if expr.value:
-            yield from _row_paths(parse_expression(expr.value))
+            val = result if isinstance(result, Expression) else parse_expression(result)
+            yield from _row_paths(val)
+        if expr.value is not None:
+            else_val = expr.value if isinstance(expr.value, Expression) else parse_expression(expr.value)
+            yield from _row_paths(else_val)
     elif expr.type != ExprType.AGGREGATION:
         for arg in expr.args or ():
             if isinstance(arg, Expression):
@@ -570,7 +707,14 @@ def _column_expression(column: tuple) -> Expression:
     if column[0] == "expression":
         return parse_expression(column[1])
     if column[0] == "function":
-        return Expression(ExprType.FUNCTION, column[1], [Expression(ExprType.FIELD, column[2])])
+        param = column[2]
+        if isinstance(param, Path):
+            operand = Expression(ExprType.FIELD, param)
+        else:
+            operand = parse_expression(param)
+            if operand.type == ExprType.LITERAL:
+                operand = Expression(ExprType.FIELD, param)
+        return Expression(ExprType.FUNCTION, column[1], [operand])
     return Expression(ExprType.FIELD, column[1])
 
 
@@ -619,6 +763,21 @@ def _rebase_predicate_paths(
     def rebase_expression(expr: Expression) -> Expression:
         if expr.type == ExprType.FIELD:
             return replace(expr, value=rebase(expr.value))
+        if expr.type == ExprType.CASE:
+            new_args = [
+                (
+                    visit(cond)
+                    if isinstance(
+                        cond,
+                        (Condition, AndCondition, OrCondition, NotCondition, BetweenCondition, InCondition),
+                    )
+                    else cond,
+                    rebase_expression(val) if isinstance(val, Expression) else val,
+                )
+                for cond, val in (expr.args or ())
+            ]
+            new_else = rebase_expression(expr.value) if isinstance(expr.value, Expression) else expr.value
+            return replace(expr, value=new_else, args=new_args)
         if not expr.args:
             return expr
         return replace(expr, args=[
@@ -630,8 +789,14 @@ def _rebase_predicate_paths(
             return replace(node, left=visit(node.left), right=visit(node.right))
         if isinstance(node, NotCondition):
             return replace(node, condition=visit(node.condition))
-        if isinstance(node, (BetweenCondition, InCondition)):
-            return replace(node, field=rebase(node.field))
+        if isinstance(node, BetweenCondition):
+            new_field = rebase_expression(node.field) if isinstance(node.field, Expression) else rebase(node.field)
+            new_low = rebase_expression(node.low) if isinstance(node.low, Expression) else node.low
+            new_high = rebase_expression(node.high) if isinstance(node.high, Expression) else node.high
+            return replace(node, field=new_field, low=new_low, high=new_high)
+        if isinstance(node, InCondition):
+            new_field = rebase_expression(node.field) if isinstance(node.field, Expression) else rebase(node.field)
+            return replace(node, field=new_field)
         return replace(node, expr=rebase_expression(node.expr))
 
     return visit(predicate)
@@ -654,13 +819,49 @@ def _scope_array_filter(predicate: Predicate, scope: Path) -> tuple[Predicate, b
     return rewritten, uses_child, uses_parent
 
 
-def _sort_filter(order_by: str, sort_direction: str, *, safe: bool = False) -> str:
-    sort_expr = generate_jq_path(
-        parse_path(order_by), context="root", null_check=safe
-    )
-    return f" | sort_by({sort_expr})" + (
-        " | reverse" if sort_direction == "desc" else ""
-    )
+def _normalize_sort_specs(order_by, sort_direction: str) -> list[tuple[str | Path, str]]:
+    if not order_by:
+        return []
+    if isinstance(order_by, (list, tuple)):
+        return [(field, direction) for field, direction in order_by]
+    return [(order_by, sort_direction)]
+
+
+def _sort_filter(order_by, sort_direction: str, *, safe: bool = False) -> str:
+    specs = _normalize_sort_specs(order_by, sort_direction)
+    if not specs:
+        return ""
+    if len(specs) == 1:
+        field, direction = specs[0]
+        sort_expr = generate_jq_path(parse_path(field), context="root", null_check=safe)
+        return f" | sort_by({sort_expr})" + (" | reverse" if direction == "desc" else "")
+
+    directions = {direction for _, direction in specs}
+    if len(directions) == 1:
+        exprs = [generate_jq_path(parse_path(field), context="root", null_check=safe) for field, _ in specs]
+        direction = next(iter(directions))
+        return f" | sort_by([{', '.join(exprs)}])" + (" | reverse" if direction == "desc" else "")
+
+    # Sort from least-significant to most-significant key.
+    # For descending keys in multi-column sorts, group_by | reverse | add // []
+    # reverses group order without flipping tie-breaking order from earlier sort keys.
+    stages = []
+    for field, direction in reversed(specs):
+        sort_expr = generate_jq_path(parse_path(field), context="root", null_check=safe)
+        if direction == "desc":
+            stages.append(f" | (group_by({sort_expr}) | reverse | add // [])")
+        else:
+            stages.append(f" | sort_by({sort_expr})")
+    return "".join(stages)
+
+
+def _slice_filter(limit: str | None) -> str:
+    if not limit:
+        return ""
+    limit_str = str(limit)
+    if ":" in limit_str:
+        return f" | .[{limit_str}]"
+    return f" | .[0:{limit_str}]"
 
 
 def _gen_field_selector(
@@ -701,6 +902,9 @@ def _gen_field_selector(
 def _aggregate_projection(field: tuple) -> bool:
     if field[0] in ("aggregation", "count_distinct"):
         return True
+    if field[0] == "function":
+        expr = _column_expression(field)
+        return contains_aggregate(expr) and not any(_row_paths(expr))
     if field[0] != "expression":
         return False
     expr = parse_expression(field[1])
@@ -770,7 +974,13 @@ def generate_jq_filter(
             elif from_path:
                 base_selector = f"{_input_array(from_path, [])} | {base_selector}"
             if order_by:
-                order_by = _strip_array_context(order_by, field_array_context)
+                if isinstance(order_by, (list, tuple)):
+                    order_by = tuple(
+                        (_strip_array_context(f, field_array_context), d)
+                        for f, d in order_by
+                    )
+                else:
+                    order_by = _strip_array_context(order_by, field_array_context)
 
     if condition is not None and not isinstance(condition, str):
         condition = generate_jq_condition(condition, base_context)
@@ -813,9 +1023,31 @@ def generate_jq_filter(
         if order_by:
             jq_filter += _sort_filter(order_by, sort_direction)
         if limit:
-            jq_filter += f" | .[0:{limit}]"
+            jq_filter += _slice_filter(limit)
     else:
-        if fields == [("field", "*", "*")]:
+        if len(fields) == 1 and fields[0][0] == "except":
+            excluded = fields[0][1]
+            del_paths = ", ".join(
+                generate_jq_path(parse_path(path), context="root", null_check=True)
+                for path in excluded
+            )
+            drop_expr = f'if type=="object" then del({del_paths}) else . end'
+            row_filter = f"select({condition}) | " if condition else ""
+            if from_path:
+                jq_filter = f"[{base_selector} | {row_filter}{drop_expr}]"
+            else:
+                jq_filter = (
+                    f'if type=="array" then [.[] | {row_filter}{drop_expr}] '
+                    f'elif type=="object" then [{row_filter}{drop_expr}] '
+                    "else . end"
+                )
+            if distinct:
+                jq_filter += " | unique"
+            if order_by:
+                jq_filter += _sort_filter(order_by, sort_direction, safe=True)
+            if limit:
+                jq_filter += _slice_filter(limit)
+        elif fields == [("field", "*", "*")]:
             if from_path:
                 jq_filter = f"[{base_selector}]"
             else:
@@ -830,7 +1062,7 @@ def generate_jq_filter(
             if order_by:
                 jq_filter += _sort_filter(order_by, sort_direction)
             if limit:
-                jq_filter += f" | .[0:{limit}]"
+                jq_filter += _slice_filter(limit)
 
         else:
             sel = []
@@ -839,11 +1071,13 @@ def generate_jq_filter(
                 if s:
                     sel.append(s)
             map_filter = f"{{ {', '.join(sel)} }}"
-            sort_path = parse_path(order_by).elements if order_by else []
-            sort_projection = (
-                len(sort_path) == 1
-                and sort_path[0].type == PathType.FIELD
-                and any(field[-1] == sort_path[0].value for field in fields)
+            sort_specs = _normalize_sort_specs(order_by, sort_direction)
+            projected_names = {field[-1] for field in fields}
+            sort_projection = bool(sort_specs) and all(
+                len(parse_path(sort_field).elements) == 1
+                and parse_path(sort_field).elements[0].type == PathType.FIELD
+                and parse_path(sort_field).elements[0].value in projected_names
+                for sort_field, _ in sort_specs
             )
             source_sort = ""
             if order_by and not sort_projection:
@@ -878,6 +1112,6 @@ def generate_jq_filter(
             if sort_projection:
                 jq_filter += _sort_filter(order_by, sort_direction)
             if limit:
-                jq_filter += f" | .[0:{limit}]"
+                jq_filter += _slice_filter(limit)
     logging.info(f"Generated jq filter: {jq_filter}")
     return jq_filter

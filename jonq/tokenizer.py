@@ -28,11 +28,11 @@ def tokenize_with_lexer(query, *, with_positions=False):
         ("WHITESPACE", r"\s+"),
         (
             "KEYWORD",
-            r"\b(?i:select|if|sort|group|by|having|as|and|or|asc|desc|from|distinct|limit|in|not|like|between|contains|case|when|then|else|end|is|null|coalesce)\b",
+            r"\b(?i:select|if|where|sort|group|by|having|as|and|or|asc|desc|from|distinct|limit|in|not|like|ilike|between|contains|case|when|then|else|end|is|null|coalesce)\b",
         ),
         ("FUNCTION_CALL", r"\w+\s*\(\s*\*\s*\)"),
         ("FUNCTION_PARAM", r"\w+\s*\(\s*[\w\.\[\]]+\s*\)"),
-        ("OPERATOR", r"\|\||<=|>=|!=|=|<|>|\+|\*|\/|%"),
+        ("OPERATOR", r"\|\||<=|>=|!=|=|<|>|~|\+|\*|\/|%"),
         ("ARITHMETIC_MINUS", r"\s-\s"),
         ("STRING", r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\''),
         ("NUMBER", r"\d+(?:\.\d+)?"),
@@ -96,7 +96,10 @@ def tokenize_with_lexer(query, *, with_positions=False):
             tokens.append(Token(TokenType.NUMBER, value, position))
 
         elif token_type == "IDENTIFIER":
-            tokens.append(Token(TokenType.IDENTIFIER, value, position))
+            if value == "-":
+                tokens.append(Token(TokenType.OPERATOR, "-", position))
+            else:
+                tokens.append(Token(TokenType.IDENTIFIER, value, position))
 
         elif token_type == "PUNCTUATION":
             tokens.append(Token(TokenType.PUNCTUATION, value, position))

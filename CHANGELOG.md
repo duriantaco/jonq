@@ -1,31 +1,56 @@
 # Changelog
 
-## Unreleased
+## [v0.4.0] - 2027-01-02
 
 ### Added
-- **JSON workbench commands**: `jonq profile`, `jonq diff`, `jonq check`, and `jonq run`.
-- **`jonq.yaml` workflows** for named queries and repeatable field/type/null/count checks.
-- **Profile output** with field presence, null count, missing count, type conflicts, and sample values.
-- **Shape diffing** for added, removed, changed, newly optional, and newly nullable fields.
+- **Functions and expressions in `WHERE` / `IF`**: scalar functions (`upper`, `lower`, `trim`, `length`, `substr`, `coalesce`, `type`, etc.), unary minus, and arithmetic expressions (`price * qty > 100`, `upper(trim(city)) in ('NY', 'LA')`, `length(tags) between 1 and 3`) now work inside filter predicates with null- and type-safe evaluation.
+- **Deep JSON search (`jonq find`)**: search keys and/or scalar values at any depth (substring, smart-case, `-i`/`-s`, `--regex`) across JSON, NDJSON, globs, `.gz`, and stdin, with exact paths and runnable query suggestions.
+- **Wide-object exclusion**: `select * except (a, b)` / `select * exclude (a, b)` drops noisy or sensitive fields without listing every remaining column.
+- **Everyday query filters & pagination**: `ilike` (case-insensitive `like`), `matches` / `~` (regex), infix `not in` / `not like` / `not ilike` / `not contains` / `not matches` / `not between`, multi-column `sort` / `order by` (`sort city asc, age desc`), and `offset N`.
+- **Shaping functions**: `join(arr, sep)`, `split(str, sep)`, `replace(str, old, new)`, `substr(str, start[, len])`, and `default(expr, fallback)`.
+- **Interactive REPL dot-commands**: `.schema`, `.profile`, `.find`, `.format`, `.limit`, `.jq`, `.explain`, `.save`, and `.help` inside `jonq -i`.
+- **Transparent `.gz` input support**: `.json.gz`, `.ndjson.gz`, and `.jsonl.gz` work directly across queries, inspect, `find`, `profile`, `diff`, `check`, and `run`.
+- **JSON workbench commands**: `jonq profile`, `jonq diff`, `jonq check`, and `jonq run`, with `--from` array scoping, glob patterns, and piped stdin (`-`) support.
+- **`jonq.yaml` workflows** for named queries (with optional `{{var}}` template placeholders and CLI source overrides) and repeatable contract checks.
+- **Contract bootstrapping & JSON Schema export**: `jonq check --init` generates a starter `jonq.yaml` check from a sample payload, and `jonq profile --format json-schema` exports an inferred Draft 2020-12 JSON Schema.
+- **Richer contract checks**: `forbid`, `enum`, `pattern`, `ranges` (`--range`), and `unique` assertions alongside `require`, `no_null`, `types`, `min_count`, and `max_count`.
+- **Breaking-change drift gating**: `jonq diff --fail-on breaking` and `--ignore` distinguish breaking changes (removed fields, type changes, newly missing/nullable fields) from additive changes.
+- **`order by` alias** accepted alongside `sort`.
 - **Inspect suggestions** find nested row arrays and show runnable `from` queries. Inspect accepts piped JSON and NDJSON files.
 
 ### Changed
+- Unified expression and condition parsing into a single token-driven recursive-descent parser (`jonq/expr_parser.py`), removing duplicate regex parsers in `jonq/parser.py` and `jonq/query_parser.py`.
+- Direct zero-copy `jq` file execution passes local files straight to `jq` instead of slurping and re-parsing them in Python, and large root-array schema validation short-circuits after the first confirming chunk.
+- `--stream` and `--follow` now run through a single persistent `jq --unbuffered` process instead of spawning a new `jq` process per chunk or per line.
+- Removed the `aiofiles` runtime dependency in favor of `asyncio.to_thread`.
+- Clarified jonq's product positioning and boundaries against raw `jq`, SQL analytics engines, `gron`/`jello`/`dasel`/`yq`, and JSON Schema validators across `README.md` and `docs/source/comparison.rst`.
 - The CLI no longer fetches URLs. Save the JSON locally or pipe it into jonq.
-- `like 'Al'` now matches only `Al`. Use `like '%Al%'` for a substring. Only strings and numbers can match.
 - Selecting parent fields alongside unaggregated child values requires an explicit row source. Query independent child arrays separately.
 - Streaming reads local root-array JSON incrementally and still checks referenced fields. The CLI stages JSON, JSONL, and raw results on disk until processing succeeds.
 
 ### Fixed
+- Preserve real `_empty` fields in CSV output.
 - Expanding a child array beside a parent field no longer adds an empty row for parents with no children. Indexed lookups tolerate fields that vary between strings and objects.
 - Keep nested calculations on the same child row. Count each matching parent once and apply filters before grouping.
-- Skip missing and null inputs in aggregates. Keep zero and false in counts. Support calculated group keys and text dates in min and max.
-- Keep both values when selected paths share a last key. Report ambiguous columns, invalid expressions and missing source arrays.
-- Reject root array indices in streaming mode so each chunk cannot return a different row for the same index.
+- Support calculated group keys and reject root array indices in streaming mode so each chunk cannot return a different row for the same index.
+- Mixed-direction multi-column sorts (`sort cnt desc, sum_age asc`) now preserve secondary tie-breaking order cleanly via `group_by(...) | reverse | add // []`.
+- Unary minus on identifiers (`-age`) and standalone arithmetic minus (`a - b`) are now tokenized and parsed consistently.
+- Nested scalar function calls and expressions inside top-level functions (such as `upper(trim(name))`, `round(price * 1.1)`, and `round(avg(age))`) now compile and validate properly instead of treating their argument as a literal field name.
+- `in (...)` lists now split arguments quote-aware so commas inside string literals (such as `city in ('New, York', 'LA')`) no longer break generated jq filters.
+- `count(distinct field)` skips missing and null values, matching `count(field)`.
+- `from` reports an error when the input has no array at its path. A misspelled path, a path to an object, or `from items` on an array of records returned `[]`. Errors from jonq's own checks print without the jq filter.
+- Aggregates compute calculations such as `sum(price * qty)` for each row. They read the calculation as a field name and returned 0. Rows with a missing operand are skipped, and nested aggregates such as `sum(max(x))` report an error.
+- `min` and `max` compare text when a column has no numbers. Normalize timestamps to a common UTC format for chronological results.
+- With `group by`, `avg`, `min`, and `max` of an array field use every element in the group. They used each row's sum, so `min(scores)` over `[1, 3]` and `[5]` returned 4.
+- `count(field)` skips missing and null values. It counted every row, so `count(closed_at)` matched `count(*)`.
+- Selected fields no longer overwrite each other. `select id, user.id` returned only the user ID under `id`. A nested field whose name collides now keeps its full path, such as `user.id`, and remaining duplicate names report an error that suggests an alias.
+- A filter on a child path such as `tags[] = 'a'` keeps each parent row once when any child value matches. Rows were repeated once per matching value, which inflated counts. `in`, `between`, and numeric comparisons test each value on its own.
+- `like` matches the whole value. `like 'Al'` matched `xAl`, `'a%c'` matched nothing, `'%.%'` matched every value, and `'a(b'` stopped jq. `%` can now appear anywhere in a pattern, and null no longer matches `'nu%'`.
+- `not` applies only to the condition right after it, so `not a = 1 and b = 1` means `(not a = 1) and b = 1`. It previously negated the whole `and`. `between` ranges and `is null` checks combine with `and`.
+- `sum`, `avg`, `min`, and `max` beside row fields read each row's array and now fail on a scalar instead of returning it. For example, `select v, v / sum(v)` returned 1 for every row.
 - Preserve `false` and quoted keys in jq queries. Apply filters, sorting, and limits to the intended rows, and compare numeric thresholds against JSON numbers.
 - Keep query diagnostics on stderr and suggest repairs using the original input path or stdin. Repairs change field references and preserve literal values. Preserve raw value whitespace and clear stale CSV exports after successful empty queries.
 - Read complete jq output, handle subprocess errors, and preserve valid JSON when combining streamed chunks.
-- Match `like` patterns with only `%` as a wildcard, anywhere in the pattern. Regex characters such as `+`, `.`, and `(` now match themselves.
-- Return a row once when several array items match `like`. Keep punctuation and keywords inside quoted patterns when combining filters.
 
 ## [v0.3.4] - 2026-04-30
 

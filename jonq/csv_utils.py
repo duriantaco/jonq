@@ -64,10 +64,7 @@ def json_to_csv(json_data, *, limit=None):
     flattened_data = []
     for item in data:
         if isinstance(item, dict):
-            flattened = flatten_json(item, sep=".")
-            if not flattened and isinstance(item, dict):
-                flattened = {"_empty": ""}
-            flattened_data.append(flattened)
+            flattened_data.append(flatten_json(item, sep="."))
         else:
             flattened_data.append({"value": item})
 
@@ -75,10 +72,9 @@ def json_to_csv(json_data, *, limit=None):
     for item in flattened_data:
         fieldnames.update(item.keys())
 
-    if "_empty" in fieldnames and len(fieldnames) > 1:
-        fieldnames.remove("_empty")
-
-    fieldnames = sorted(list(fieldnames))
+    # A placeholder header is only needed when every row has no fields.
+    # Real JSON fields named "_empty" must remain ordinary columns.
+    fieldnames = sorted(fieldnames) or ["_empty"]
 
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=fieldnames, quoting=csv.QUOTE_MINIMAL)
@@ -88,8 +84,6 @@ def json_to_csv(json_data, *, limit=None):
     for item in rows:
         row = {}
         for key, value in item.items():
-            if key == "_empty" and len(fieldnames) > 0 and "_empty" not in fieldnames:
-                continue
             if isinstance(value, (dict, list)):
                 row[key] = _dumps(value)
             else:

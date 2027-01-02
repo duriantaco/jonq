@@ -175,6 +175,27 @@ def test_raw_output_keeps_empty_values_and_trailing_newlines():
     assert result.stdout == "Alice\n\n\n"
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ([{"_empty": "customer value", "id": 1}, {"id": 2}],
+         [["_empty", "id"], ["customer value", "1"], ["", "2"]]),
+        ([{}, {"_empty": "real", "id": 2}, {}],
+         [["_empty", "id"], ["", ""], ["real", "2"], ["", ""]]),
+        ([{"_empty": None, "id": 1}], [["_empty", "id"], ["", "1"]]),
+        ([{}, {"id": 2}], [["id"], [""], ["2"]]),
+        ([{}, {}], [["_empty"], [""], [""]]),
+        ([{"_empty": "real"}, {}], [["_empty"], ["real"], [""]]),
+    ],
+)
+def test_csv_keeps_real_empty_field_and_empty_rows(data, expected):
+    result = run_jonq("select *", "--format", "csv", stdin=json.dumps(data))
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert list(csv.reader(io.StringIO(result.stdout), strict=True)) == expected
+
+
 def test_follow_csv_writes_one_header_and_reports_invalid_lines():
     data = '{"name":"Alice","age":32}\n{},{}\n{"name":"Bob","age":25}\n'
 

@@ -181,12 +181,22 @@ def _replace_field_references(
                 active_replacements = having_replacements
             elif token.value in {"sort", "from", "limit"}:
                 active_replacements = replacements
+        elif token.value.lower() == "order" and index + 1 < len(tokens) and tokens[index + 1].value.lower() == "by":
+            active_replacements = replacements
         if token.type != TokenType.IDENTIFIER or token.value not in active_replacements:
             continue
         preceding = tokens[index - 1].value.lower() if index else ""
-        if preceding in {"as", "from", "contains", "like"}:
+        if preceding in {"as", "from", "contains", "like", "ilike", "matches", "~"}:
             continue
-        if preceding == "sort" and token.value in aliases:
+        is_order_target = (
+            preceding == "sort"
+            or (
+                preceding == "by"
+                and index >= 2
+                and tokens[index - 2].value.lower() == "order"
+            )
+        )
+        if is_order_target and token.value in aliases:
             continue
         if index + 1 < len(tokens) and tokens[index + 1].value == "(":
             continue
@@ -227,8 +237,19 @@ def _predicate_fields(predicate):
         yield from _predicate_fields(predicate.right)
     elif isinstance(predicate, NotCondition):
         yield from _predicate_fields(predicate.condition)
-    elif isinstance(predicate, (BetweenCondition, InCondition)):
-        yield predicate.field
+    elif isinstance(predicate, BetweenCondition):
+        if isinstance(predicate.field, Expression):
+            yield from _expression_fields(predicate.field)
+        else:
+            yield predicate.field
+        for bound in (predicate.low, predicate.high):
+            if isinstance(bound, Expression):
+                yield from _expression_fields(bound)
+    elif isinstance(predicate, InCondition):
+        if isinstance(predicate.field, Expression):
+            yield from _expression_fields(predicate.field)
+        else:
+            yield predicate.field
     elif isinstance(predicate, Condition):
         yield from _expression_fields(predicate.expr)
 
@@ -239,10 +260,24 @@ def _expression_fields(expression):
             yield expression.value
     elif expression.type == ExprType.CASE:
         for condition, value in expression.args or ():
-            yield from _predicate_fields(parse_condition_string(condition))
-            yield from _expression_fields(parse_expression(value))
-        if expression.value:
-            yield from _expression_fields(parse_expression(expression.value))
+            pred = (
+                condition
+                if isinstance(
+                    condition,
+                    (Condition, AndCondition, OrCondition, NotCondition, BetweenCondition, InCondition),
+                )
+                else parse_condition_string(condition)
+            )
+            yield from _predicate_fields(pred)
+            val_expr = value if isinstance(value, Expression) else parse_expression(value)
+            yield from _expression_fields(val_expr)
+        if expression.value is not None:
+            else_expr = (
+                expression.value
+                if isinstance(expression.value, Expression)
+                else parse_expression(expression.value)
+            )
+            yield from _expression_fields(else_expr)
     elif expression.type == ExprType.AGGREGATION:
         for argument in expression.args or ():
             if argument != "*":
@@ -261,17 +296,32 @@ def _field_refs_from_compiled(compiled) -> tuple[list[str], list[str], dict[str,
         aliases[alias] = kind != "field" or alias != values[0]
         if kind == "field":
             refs.append(values[0])
+        elif kind == "except":
+            refs.extend(values[0])
         elif kind == "aggregation":
             if values[-1] != "*":
                 refs.extend(_expression_fields(aggregate_operand(values[-1])))
-        elif kind in {"count_distinct", "function"}:
+        elif kind == "count_distinct":
             refs.append(values[-1])
+        elif kind == "function":
+            operand = parse_expression(values[-1])
+            if operand.type == ExprType.LITERAL:
+                refs.append(values[-1])
+            else:
+                refs.extend(_expression_fields(operand))
         elif kind == "expression":
             refs.extend(_expression_fields(parse_expression(values[0])))
 
     refs.extend(key for key in compiled.group_by or () if key not in aliases)
-    if compiled.order_by and compiled.order_by not in aliases:
-        refs.append(compiled.order_by)
+    if compiled.order_by:
+        order_fields = (
+            [field for field, _ in compiled.order_by]
+            if isinstance(compiled.order_by, (list, tuple))
+            else [compiled.order_by]
+        )
+        for order_field in order_fields:
+            if order_field not in aliases:
+                refs.append(order_field)
     refs.extend(_predicate_fields(compiled.predicate))
     bad_having = []
     if compiled.having:
@@ -591,12 +641,24 @@ def validate_query_against_batches(
 def validate_query_against_schema(
     json_file: str | os.PathLike[str], query, *, source_label: str | None = None
 ) -> str | None:
+    from contextlib import closing
+    from jonq.json_utils import loads
+    from jonq.stream_utils import detect_json_structure, iter_json_array_chunks
+
+    label = source_label if source_label is not None else os.fspath(json_file)
     try:
+        # Large root-array files stream-validate by chunk and stop as soon as all
+        # referenced fields are confirmed present (typically after the first chunk).
+        if os.path.getsize(json_file) > 262_144 and detect_json_structure(json_file):
+            with closing(iter_json_array_chunks(json_file)) as chunks:
+                return validate_query_against_batches(
+                    (loads(chunk) for chunk in chunks),
+                    query,
+                    source_label=label,
+                )
         with open(json_file, "r", encoding="utf-8") as fp:
-            data = json.load(fp)
-        return validate_query_against_batches(
-            (data,), query, source_label=source_label if source_label is not None else os.fspath(json_file)
-        )
+            data = loads(fp.read())
+        return validate_query_against_batches((data,), query, source_label=label)
     except (OSError, ValueError, KeyError):
         return None
 

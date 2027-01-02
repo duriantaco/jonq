@@ -29,6 +29,7 @@ class ExprType(Enum):
     BINARY_CONDITION = 5
     FUNCTION = 6
     CASE = 7
+    UNARY = 8
 
 
 @dataclass
@@ -57,14 +58,14 @@ class OrCondition:
 
 @dataclass
 class BetweenCondition:
-    field: Union[str, Path]
+    field: Union[str, Path, Expression]
     low: Any
     high: Any
 
 
 @dataclass
 class InCondition:
-    field: Union[str, Path]
+    field: Union[str, Path, Expression]
     values: List[Any]
 
 

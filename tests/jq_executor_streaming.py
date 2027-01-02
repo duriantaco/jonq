@@ -57,7 +57,7 @@ class TestExecutorStreaming:
         filter_individual = '.[] | select(.id > 490)'
         
         compact_filter = filter_individual + " | tostring" 
-        regular_stdout, _ = run_jq(self.large_json.name, compact_filter)
+        _regular_stdout, _ = run_jq(self.large_json.name, compact_filter)
         
         array_filter = '[' + filter_individual + ']'
         array_stdout, _ = run_jq(self.large_json.name, array_filter)

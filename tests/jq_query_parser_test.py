@@ -38,7 +38,7 @@ def test_select_fields():
     ],
 )
 def test_if_conditions(q, bits):
-    _, cond, *rest = _extract(q)
+    _, cond, *_ = _extract(q)
     for b in bits:
         assert b in cond
 

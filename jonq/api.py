@@ -60,7 +60,7 @@ class CompiledQuery:
     condition: str | None
     group_by: tuple[str, ...]
     having: str | None
-    order_by: str | None
+    order_by: str | tuple[tuple[str, str], ...] | None
     sort_direction: str
     limit: str | None
     from_path: str | None
@@ -161,6 +161,7 @@ async def execute_async(
     limit: int | None = None,
     validate: bool = True,
     source_label: str | None = None,
+    parse_data: bool = True,
 ) -> QueryResult:
     _validate_result_format(format, allowed={"json", "csv", "jsonl"})
     compiled = _coerce_compiled_query(query)
@@ -186,6 +187,7 @@ async def execute_async(
         source_path=source_info["path"],
         output_format=format,
         limit=limit,
+        parse_data=parse_data,
     )
 
 
@@ -325,6 +327,7 @@ def _build_result(
     source_path: str | None,
     output_format: str,
     limit: int | None,
+    parse_data: bool = True,
 ) -> QueryResult:
     if stderr:
         if source_path is not None and not stderr.startswith("Invalid JSON:"):
@@ -343,7 +346,7 @@ def _build_result(
         text = _json_to_jsonl(text)
 
     data = None
-    if output_format == "json" and text:
+    if parse_data and output_format == "json" and text:
         data = loads(text)
 
     return QueryResult(
@@ -435,6 +438,7 @@ def _streaming_restriction(compiled: CompiledQuery) -> str | None:
     if compiled.group_by or compiled.order_by or compiled.limit or compiled.distinct or any(
         field[0] in {"aggregation", "count_distinct"}
         or (field[0] == "expression" and contains_aggregate(parse_expression(field[1])))
+        or (field[0] == "function" and contains_aggregate(parse_expression(field[2])))
         for field in compiled.fields
     ):
         return (

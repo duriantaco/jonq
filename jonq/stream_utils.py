@@ -111,7 +111,7 @@ def _iter_root_array_values(source):
 
 def _join_validated_chunk(values: list[str]) -> str:
     chunk = "[" + ",".join(values) + "]"
-    json.loads(chunk)
+    loads(chunk)
     return chunk
 
 

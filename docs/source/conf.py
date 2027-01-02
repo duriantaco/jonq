@@ -4,7 +4,7 @@ import os
 project = 'jonq'
 copyright = f'{datetime.datetime.now().year}, oha'
 author = 'oha'
-release = '0.3.0'
+release = '0.4.0'
 
 on_rtd = os.environ.get('READTHEDOCS') == 'True'
 
@@ -80,7 +80,7 @@ html_theme_options = {
     },
     
     "navigation_with_keys": True,
-    "announcement": "jonq v0.3.0 is now available. Check the usage guide for JSONL, streaming, and Python API examples.",
+    "announcement": "jonq is a terminal & CI JSON workbench powered by readable jq — inspect, find, query, profile, diff, and validate JSON/NDJSON.",
 }
 
 html_static_path = ['_static']

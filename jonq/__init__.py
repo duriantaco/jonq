@@ -1,4 +1,4 @@
-"""jonq - Human-readable syntax for jq"""
+"""jonq - Terminal & CI JSON workbench powered by readable jq."""
 
 from .constants import VERSION as __version__  # noqa: F401 — single source of truth
 

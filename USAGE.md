@@ -45,6 +45,16 @@ cat > nested.json <<'JSON'
 JSON
 ```
 
+## Find Keys or Values First
+
+Search a large or unfamiliar JSON, NDJSON, or `.gz` file to discover exact paths and runnable queries:
+
+```bash
+jonq find response.json "timeout"
+jonq find response.json --key email
+cat response.json | jonq find "50[0-9]" --regex
+```
+
 ## Inspect JSON First
 
 Run jonq with no query to see the root shape, fields, sample values, and suggested queries. This also works with piped input.
@@ -58,6 +68,7 @@ cat users.json | jonq
 
 ```bash
 jonq users.json "select *"
+jonq users.json "select * except (internal_notes)"
 jonq users.json "select name, age"
 jonq users.json "select name as full_name, age as years"
 ```
@@ -80,7 +91,7 @@ In an ordered comparison such as `where age > 30`, a numeric literal requires th
 
 ```bash
 jonq users.json "select name, age sort age desc"
-jonq users.json "select name, age sort age desc limit 2"
+jonq users.json "select name, city, age order by city asc, age desc limit 2 offset 1"
 jonq users.json "select * limit 2"
 jonq users.json "select distinct city"
 ```
@@ -181,6 +192,17 @@ jonq large.json "select id, name if active = true" --stream
 
 It rejects global operations such as aggregation, grouping, sorting, distinct, and limit because those require the full input.
 Use batch mode for `from [1].orders`. Streaming supports indices within each row, such as `from [].orders[0].items`.
+
+## Profile, Diff, Check, and Run
+
+```bash
+jonq profile response.json --from users
+jonq profile response.json --from users --format json-schema
+jonq diff old.json new.json --from users --ignore request_id --fail-on breaking
+jonq check --init response.json --from users > jonq.yaml
+jonq check response.json --from users --require id,email --forbid secret --unique id
+jonq run users_by_status prod.json --var status=active
+```
 
 ## Debugging Queries
 

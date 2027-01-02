@@ -1,38 +1,59 @@
-Comparison
-===========
+Comparison & Product Positioning
+=================================
 
-Where jonq Fits
-----------------
+Where jonq Stands as a Product
+------------------------------
 
-jonq is a CLI JSON exploration and extraction tool. It is not a database, ETL system, or BI layer.
+``jonq`` is a **local JSON & CI workbench powered by readable jq**. It occupies the practical middle ground between raw ``jq`` one-liners and heavyweight database or formal schema-validation stacks.
 
 .. important::
 
-   Use jonq while the problem is still "understand this JSON" or "reshape this payload" from the shell.
-   Once the problem becomes relational analytics, joins, window functions, or large-scale data movement, move to a tool built for that job.
+   Use ``jonq`` whenever your job is to **inspect** an unfamiliar JSON/NDJSON payload, **query and reshape** nested records, **profile** real field coverage, **diff** breaking shape drift, or **check** payload contracts in CI.
+   Once the job becomes multi-table joins, window functions, Parquet analytics, or formal JSON Schema Draft 2020-12 spec validation with ``$ref``/``oneOf``, move to a tool built for that job.
 
-When to Use jonq
-~~~~~~~~~~~~~~~~~
+Core Workflow
+~~~~~~~~~~~~~
 
-- You have raw JSON from an API, config file, or log stream.
-- You want to inspect nested paths before writing a query.
-- You need a readable jq one-liner in a shell script or CI job.
-- You want to reshape nested JSON before handing it to another system.
+``jonq`` connects five everyday JSON tasks in one small CLI:
 
-When to Use Something Else
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1. **Inspect & find**: ``jonq response.json`` (shape, samples, suggestions) and ``jonq find response.json "timeout"`` (locate any key or value at any nesting depth with runnable query suggestions).
+2. **Query & reshape**: ``jonq response.json "select id, email from users where active = true" -t`` — readable SQL-like queries compiled to safe ``jq``, exported to JSON, JSONL, CSV, table, YAML, or raw lines.
+3. **Profile**: ``jonq profile response.json --from users`` — full presence, nullability, missing counts, type conflicts, or inferred JSON Schema (``--format json-schema``).
+4. **Diff**: ``jonq diff old.json new.json --from users --fail-on breaking`` — catch removed fields, type changes, and newly optional/nullable fields in CI without failing on additive changes.
+5. **Check & reuse**: ``jonq check --init response.json --from users > jonq.yaml`` followed by ``jonq check --all`` and ``jonq run <query> --var ...`` for repeatable terminal and CI workflows.
 
-- Use **raw jq** when you already know the exact jq filter you want.
-- Use `jello <https://github.com/kellyjonbrazil/jello>`_ when you want Python expressions over JSON from the CLI.
-- Use `gron <https://github.com/tomnomnom/gron>`_ when you want grep-friendly flattened assignment lines.
-- Use an **analytics engine or database** when you need joins, window functions, or repeated analytical queries over larger datasets.
+Product Boundaries & Non-Goals
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Typical Workflow
-~~~~~~~~~~~~~~~~~
+Keeping strict boundaries is intentional — it keeps ``jonq`` fast, predictable, and easy to trust:
 
-1. Explore unknown JSON with jonq.
-2. Extract or normalize the fields you need.
-3. Pipe the result into the next shell command, script, or analytical system if you need more processing afterward.
+- **Local & piped inputs only**: ``jonq`` reads local JSON/NDJSON/``.gz`` files, globs, and stdin (``curl ... | jonq``). It is not a network client.
+- **No lock-in**: ``--jq`` and ``--explain`` always print the exact generated ``jq`` filter so you can debug, learn, or graduate directly to raw ``jq``.
+- **Not a database or ETL engine**: no joins, window functions, CTEs, persistent catalogs, or external connectors.
+- **General-purpose JSON tool**: not a domain-specific security or log scanner.
+
+How jonq Compares to Neighboring Tools
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 38 40
+
+   * - Tool
+     - Best used for
+     - Where ``jonq`` stands instead
+   * - **Raw jq**
+     - Arbitrary Turing-complete JSON programs, custom recursive transforms, jq modules, or when you already know the exact filter
+     - Readable ``select`` / ``from`` / ``where`` syntax with safe numeric comparisons, ``false``-preserving ``coalesce``, typo repair, table/CSV/YAML output, and ``--jq``/``--explain`` to drop down to raw ``jq`` anytime
+   * - **DuckDB / SQLite / analytics engines**
+     - Multi-table joins, window functions, Parquet, repeated analytical queries over large datasets
+     - Instant shell exploration, nested JSON reshaping, and CI payload shape contracts with zero database or schema setup
+   * - **gron / jello / dasel / yq**
+     - Grep-friendly path flattening (``gron``), Python expressions in the shell (``jello``), or multi-format config editing (``dasel`` / ``yq``)
+     - One cohesive JSON/NDJSON workflow combining smart inspection, SQL-like extraction, breaking-drift ``diff``, and declarative ``jonq.yaml`` contract checks
+   * - **JSON Schema validators (ajv, check-jsonschema)**
+     - Formal Draft 2020-12 schema enforcement with ``$ref``, ``oneOf``/``anyOf``, custom formats, and shared schema registries
+     - Fast human-readable contracts inferred from real payloads (``check --init``), breaking-drift checks (``diff --fail-on breaking``), practical rules (``require``, ``forbid``, ``types``, ``enum``, ``pattern``, ``ranges``, ``unique``), plus ``profile --format json-schema`` export when you need a JSON Schema file
 
 jonq vs raw jq
 ---------------
